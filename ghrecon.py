@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """
-GH-Recon v5 - Full GitHub Recon + Self Web Audit
+GH-Recon v6 - Full GitHub Recon + Self Web Audit
+Support: localhost, private IP (192.168.x.x/10.x.x.x), domain sendiri (--i-own-this)
 Authorized security research only.
 """
 
 import argparse
+import ipaddress
 import json
 import re
 import socket
@@ -169,6 +171,182 @@ def scan_repo_for_secrets(owner, name, branch, token, max_files=100):
                 })
                 break
     return findings
+
+
+# ===================== WEB AUDIT (ATTACK) =====================
+WEB_UA = "GHRecon-SelfAudit/1.0"
+
+
+def is_private_or_local(host):
+    if host in ("localhost", "127.0.0.1", "::1", "0.0.0.0"):
+        return True
+    if host.endswith(".local"):
+        return True
+    try:
+        ip = ipaddress.ip_address(host)
+        return ip.is_private or ip.is_loopback or ip.is_link_local
+    except ValueError:
+        return False
+
+
+def web_req(url, **kw):
+    kw.setdefault("timeout", 12)
+    kw.setdefault("verify", False)
+    kw.setdefault("allow_redirects", True)
+    kw.setdefault("headers", {"User-Agent": WEB_UA})
+    return requests.get(url, **kw)
+
+
+def web_guard(url, allow_remote=False):
+    host = urlparse(url).hostname or ""
+    if is_private_or_local(host):
+        return
+    if not allow_remote:
+        console.print(
+            "[red]Target publik terdeteksi.\n"
+            "Kalau website/domain itu milikmu sendiri, jalankan dengan --i-own-this.[/red]"
+        )
+        sys.exit(1)
+    console.print(f"[yellow]Remote target: {host} (konfirmasi pemilik sendiri)[/yellow]")
+
+
+def web_check_headers(base):
+    console.rule("[bold cyan]Security Headers[/bold cyan]")
+    try:
+        r = web_req(base)
+    except Exception as e:
+        console.print(f"[red]Error: {e}[/red]")
+        return
+
+    h = {k.lower(): v for k, v in r.headers.items()}
+    expected = {
+        "strict-transport-security": "HSTS",
+        "content-security-policy": "CSP",
+        "x-content-type-options": "X-Content-Type-Options",
+        "x-frame-options": "X-Frame-Options",
+        "referrer-policy": "Referrer-Policy",
+        "permissions-policy": "Permissions-Policy",
+    }
+    t = Table(box=box.ROUNDED)
+    t.add_column("Header", style="cyan")
+    t.add_column("Status")
+    t.add_column("Value", style="dim")
+    score = 0
+    for k, label in expected.items():
+        if k in h:
+            score += 1
+            t.add_row(label, "[green]ADA[/green]", h[k][:60])
+        else:
+            t.add_row(label, "[red]MISSING[/red]", "-")
+    console.print(t)
+    console.print(Panel.fit(
+        f"Score: {score}/{len(expected)}\n"
+        f"Server: {h.get('server', '-')}\n"
+        f"X-Powered-By: {h.get('x-powered-by', '-')}\n"
+        f"Status: {r.status_code}",
+        title="Summary",
+    ))
+
+
+def web_check_tls(base):
+    console.rule("[bold cyan]TLS[/bold cyan]")
+    u = urlparse(base)
+    if u.scheme != "https":
+        console.print("[yellow]Bukan HTTPS, skip.[/yellow]")
+        return
+    host, port = u.hostname, u.port or 443
+    try:
+        ctx = ssl.create_default_context()
+        with socket.create_connection((host, port), timeout=10) as s:
+            with ctx.wrap_socket(s, server_hostname=host) as ss:
+                cert = ss.getpeercert()
+                console.print(Panel.fit(
+                    f"Protocol: {ss.version()}\n"
+                    f"Cipher: {ss.cipher()[0] if ss.cipher() else '-'}\n"
+                    f"Issuer: {dict(x[0] for x in cert.get('issuer', []))}\n"
+                    f"Valid until: {cert.get('notAfter', '-')}",
+                    title="TLS Info",
+                ))
+    except Exception as e:
+        console.print(f"[red]TLS error: {e}[/red]")
+
+
+def web_check_exposed(base):
+    console.rule("[bold red]Exposed Files[/bold red]")
+    paths = [
+        "/.git/HEAD", "/.env", "/config.php", "/wp-config.php",
+        "/robots.txt", "/sitemap.xml", "/backup.zip", "/db.sql",
+        "/phpinfo.php", "/.htaccess",
+    ]
+    t = Table(box=box.ROUNDED)
+    t.add_column("Path", style="cyan")
+    t.add_column("Status")
+    t.add_column("Size", style="dim")
+
+    for p in paths:
+        try:
+            r = web_req(urljoin(base, p))
+            if r.status_code == 200:
+                t.add_row(p, "[red]200 OPEN[/red]", str(len(r.content)))
+            elif r.status_code in (301, 302):
+                t.add_row(p, f"[yellow]{r.status_code}[/yellow]",
+                          r.headers.get("Location", "-")[:40])
+            else:
+                t.add_row(p, f"[dim]{r.status_code}[/dim]", "-")
+        except Exception as e:
+            t.add_row(p, "[red]ERR[/red]", str(e)[:30])
+    console.print(t)
+
+
+def web_check_methods(base):
+    console.rule("[bold cyan]HTTP Methods (OPTIONS)[/bold cyan]")
+    try:
+        r = requests.options(base, timeout=10, verify=False,
+                             headers={"User-Agent": WEB_UA})
+        allow = r.headers.get("Allow", r.headers.get("allow", "-"))
+        console.print(Panel.fit(
+            f"Status: {r.status_code}\nAllow: {allow}",
+            title="OPTIONS",
+        ))
+    except Exception as e:
+        console.print(f"[red]Error: {e}[/red]")
+
+
+def web_check_forms(base):
+    console.rule("[bold cyan]Forms & Inputs[/bold cyan]")
+    try:
+        r = web_req(base)
+        html = r.text
+    except Exception as e:
+        console.print(f"[red]Error: {e}[/red]")
+        return
+
+    forms = re.findall(r"<form[^>]*>", html, re.I)
+    inputs = re.findall(r"<input[^>]*>", html, re.I)
+    console.print(f"Forms: {len(forms)} | Inputs: {len(inputs)}")
+    if forms:
+        t = Table(box=box.ROUNDED)
+        t.add_column("Form tag", style="dim")
+        for f in forms[:20]:
+            t.add_row(f[:100])
+        console.print(t)
+
+
+def cmd_attack(args):
+    url = args.url
+    web_guard(url, allow_remote=args.i_own_this)
+    console.rule(f"[bold red]Self Web Audit: {url}[/bold red]")
+
+    web_check_headers(url)
+    web_check_tls(url)
+    web_check_exposed(url)
+    web_check_methods(url)
+    web_check_forms(url)
+
+    console.print(Panel.fit(
+        "Audit selesai. Hanya untuk website sendiri / lab.",
+        title="Done",
+    ))
 
 
 # ===================== GITHUB COMMANDS =====================
@@ -591,176 +769,10 @@ def cmd_loot(args):
     db.close()
 
 
-# ===================== SELF WEB AUDIT =====================
-LOCAL_HOSTS = ("localhost", "127.0.0.1", "::1", "0.0.0.0")
-WEB_UA = "GHRecon-SelfAudit/1.0"
-
-
-def is_local_url(url):
-    host = urlparse(url).hostname or ""
-    return host in LOCAL_HOSTS or host.endswith(".local")
-
-
-def web_req(url, **kw):
-    kw.setdefault("timeout", 12)
-    kw.setdefault("verify", False)
-    kw.setdefault("allow_redirects", True)
-    kw.setdefault("headers", {"User-Agent": WEB_UA})
-    return requests.get(url, **kw)
-
-
-def web_guard(url, allow_remote=False):
-    if is_local_url(url):
-        return
-    if not allow_remote:
-        console.print("[red]Hanya localhost/.local. Pakai --i-own-this jika domain sendiri.[/red]")
-        sys.exit(1)
-    console.print(f"[yellow]Remote target: {urlparse(url).hostname}[/yellow]")
-
-
-def web_check_headers(base):
-    console.rule("[bold cyan]Security Headers[/bold cyan]")
-    try:
-        r = web_req(base)
-    except Exception as e:
-        console.print(f"[red]Error: {e}[/red]")
-        return
-
-    h = {k.lower(): v for k, v in r.headers.items()}
-    expected = {
-        "strict-transport-security": "HSTS",
-        "content-security-policy": "CSP",
-        "x-content-type-options": "X-Content-Type-Options",
-        "x-frame-options": "X-Frame-Options",
-        "referrer-policy": "Referrer-Policy",
-        "permissions-policy": "Permissions-Policy",
-    }
-    t = Table(box=box.ROUNDED)
-    t.add_column("Header", style="cyan")
-    t.add_column("Status")
-    t.add_column("Value", style="dim")
-    score = 0
-    for k, label in expected.items():
-        if k in h:
-            score += 1
-            t.add_row(label, "[green]ADA[/green]", h[k][:60])
-        else:
-            t.add_row(label, "[red]MISSING[/red]", "-")
-    console.print(t)
-    console.print(Panel.fit(
-        f"Score: {score}/{len(expected)}\n"
-        f"Server: {h.get('server', '-')}\n"
-        f"X-Powered-By: {h.get('x-powered-by', '-')}\n"
-        f"Status: {r.status_code}",
-        title="Summary",
-    ))
-
-
-def web_check_tls(base):
-    console.rule("[bold cyan]TLS[/bold cyan]")
-    u = urlparse(base)
-    if u.scheme != "https":
-        console.print("[yellow]Bukan HTTPS, skip.[/yellow]")
-        return
-    host, port = u.hostname, u.port or 443
-    try:
-        ctx = ssl.create_default_context()
-        with socket.create_connection((host, port), timeout=10) as s:
-            with ctx.wrap_socket(s, server_hostname=host) as ss:
-                cert = ss.getpeercert()
-                console.print(Panel.fit(
-                    f"Protocol: {ss.version()}\n"
-                    f"Cipher: {ss.cipher()[0] if ss.cipher() else '-'}\n"
-                    f"Issuer: {dict(x[0] for x in cert.get('issuer', []))}\n"
-                    f"Valid until: {cert.get('notAfter', '-')}",
-                    title="TLS Info",
-                ))
-    except Exception as e:
-        console.print(f"[red]TLS error: {e}[/red]")
-
-
-def web_check_exposed(base):
-    console.rule("[bold red]Exposed Files[/bold red]")
-    paths = [
-        "/.git/HEAD", "/.env", "/config.php", "/wp-config.php",
-        "/robots.txt", "/sitemap.xml", "/backup.zip", "/db.sql",
-        "/phpinfo.php", "/.htaccess",
-    ]
-    t = Table(box=box.ROUNDED)
-    t.add_column("Path", style="cyan")
-    t.add_column("Status")
-    t.add_column("Size", style="dim")
-
-    for p in paths:
-        try:
-            r = web_req(urljoin(base, p))
-            if r.status_code == 200:
-                t.add_row(p, "[red]200 OPEN[/red]", str(len(r.content)))
-            elif r.status_code in (301, 302):
-                t.add_row(p, f"[yellow]{r.status_code}[/yellow]",
-                          r.headers.get("Location", "-")[:40])
-            else:
-                t.add_row(p, f"[dim]{r.status_code}[/dim]", "-")
-        except Exception as e:
-            t.add_row(p, "[red]ERR[/red]", str(e)[:30])
-    console.print(t)
-
-
-def web_check_methods(base):
-    console.rule("[bold cyan]HTTP Methods (OPTIONS)[/bold cyan]")
-    try:
-        r = requests.options(base, timeout=10, verify=False,
-                             headers={"User-Agent": WEB_UA})
-        allow = r.headers.get("Allow", r.headers.get("allow", "-"))
-        console.print(Panel.fit(
-            f"Status: {r.status_code}\nAllow: {allow}",
-            title="OPTIONS",
-        ))
-    except Exception as e:
-        console.print(f"[red]Error: {e}[/red]")
-
-
-def web_check_forms(base):
-    console.rule("[bold cyan]Forms & Inputs[/bold cyan]")
-    try:
-        r = web_req(base)
-        html = r.text
-    except Exception as e:
-        console.print(f"[red]Error: {e}[/red]")
-        return
-
-    forms = re.findall(r"<form[^>]*>", html, re.I)
-    inputs = re.findall(r"<input[^>]*>", html, re.I)
-    console.print(f"Forms: {len(forms)} | Inputs: {len(inputs)}")
-    if forms:
-        t = Table(box=box.ROUNDED)
-        t.add_column("Form tag", style="dim")
-        for f in forms[:20]:
-            t.add_row(f[:100])
-        console.print(t)
-
-
-def cmd_attack(args):
-    url = args.url
-    web_guard(url, allow_remote=args.i_own_this)
-    console.rule(f"[bold red]Self Web Audit: {url}[/bold red]")
-
-    web_check_headers(url)
-    web_check_tls(url)
-    web_check_exposed(url)
-    web_check_methods(url)
-    web_check_forms(url)
-
-    console.print(Panel.fit(
-        "Audit selesai. Ini pengecekan misconfig untuk web sendiri.",
-        title="Done",
-    ))
-
-
 # ===================== MAIN =====================
 def main():
     p = argparse.ArgumentParser(
-        description="GH-Recon v5 - Full GitHub Recon + Self Web Audit",
+        description="GH-Recon v6 - Full GitHub Recon + Self Web Audit",
     )
     p.add_argument("--token", help="GitHub token")
     p.add_argument("--db", help="Path loot.db (default: loot.db)")
@@ -809,10 +821,10 @@ def main():
     lt.add_argument("--output", help="Output file")
     lt.set_defaults(func=cmd_loot)
 
-    at = sub.add_parser("attack", help="Audit website sendiri")
-    at.add_argument("url", help="URL website sendiri, misal http://localhost:8000")
+    at = sub.add_parser("attack", help="Audit website sendiri (localhost/LAN/domain sendiri)")
+    at.add_argument("url", help="URL website sendiri")
     at.add_argument("--i-own-this", action="store_true",
-                    help="Konfirmasi kamu pemilik domain remote")
+                    help="Konfirmasi kamu pemilik domain/website remote")
     at.set_defaults(func=cmd_attack)
 
     args = p.parse_args()
