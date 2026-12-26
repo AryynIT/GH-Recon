@@ -1,20 +1,22 @@
+cat > ~/GH-Recon/ghrecon.py <<'EOF'
 #!/usr/bin/env python3
 """
-GH-Recon v3 — GitHub Recon Tool
-Support: username, URL, owner/repo, SSH URL, short URL, batch file.
-
+GH-Recon v4 — GitHub Recon + Self Web Audit
 Authorized security research only.
 """
 
 import argparse
 import json
 import re
+import socket
+import ssl
 import sys
-import time
 from datetime import datetime
 from pathlib import Path
+from urllib.parse import urljoin, urlparse
 
 import requests
+import urllib3
 from rich import box
 from rich.console import Console
 from rich.panel import Panel
@@ -22,11 +24,12 @@ from rich.table import Table
 
 from db import LootDB
 
-API = "https://api.github.com"
+urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 console = Console()
 
-# ===================== SECRET PATTERNS =====================
+API = "https://api.github.com"
 
+# ===================== SECRET PATTERNS =====================
 SECRET_PATTERNS = {
     "AWS Access Key": r"AKIA[0-9A-Z]{16}",
     "AWS Secret": r"aws(.{0,20})?['\"][0-9a-zA-Z/+]{40}['\"]",
@@ -42,57 +45,44 @@ SECRET_PATTERNS = {
 }
 
 # ===================== TARGET PARSER =====================
+def expand_short_url(url: str) -> str:
+    try:
+        r = requests.head(url, allow_redirects=True, timeout=10)
+        return r.url
+    except Exception:
+        return url
 
 
 def parse_target(value: str) -> tuple[str, str | None]:
-    """
-    Parse various GitHub target formats.
-
-    Returns (owner, repo_or_None).
-      - 'torvalds'                              → ('torvalds', None)
-      - 'https://github.com/torvalds'           → ('torvalds', None)
-      - 'https://github.com/torvalds/linux'     → ('torvalds', 'linux')
-      - 'github.com/torvalds'                   → ('torvalds', None)
-      - 'torvalds/linux'                        → ('torvalds', 'linux')
-      - 'git@github.com:torvalds/linux.git'     → ('torvalds', 'linux')
-      - 'https://github.com/orgs/google'        → ('google', None)
-      - 'https://github.com/users/foo'          → ('foo', None)
-      - 'https://gist.github.com/foo/abc123'    → ('foo', None)
-      - 'https://git.io/short'                  → expand first
-    """
     value = value.strip()
-
-    # Expand short URLs
     if value.startswith(("https://git.io/", "http://git.io/")):
         value = expand_short_url(value)
-
-    # Strip trailing slashes
     value = value.rstrip("/")
+
+    # GitHub Pages: https://user.github.io/...
+    m = re.match(r"(?:https?://)?([^.]+)\.github\.io(?:/|$)", value)
+    if m:
+        return m.group(1), None
 
     # git@github.com:owner/repo.git
     m = re.match(r"git@github\.com:([^/]+)/(.+?)(?:\.git)?$", value)
     if m:
         return m.group(1), m.group(2).removesuffix(".git")
 
-    # gist.github.com/owner/...
+    # gist
     m = re.match(r"(?:https?://)?gist\.github\.com/([^/]+)", value)
     if m:
         return m.group(1), None
 
-    # Strip protocol & host
     value = re.sub(r"^https?://", "", value)
     value = re.sub(r"^www\.", "", value)
     value = re.sub(r"^github\.com/", "", value)
-
-    # Remove query/fragment
     value = value.split("?")[0].split("#")[0]
 
     parts = [p for p in value.split("/") if p]
-
     if not parts:
         return value, None
 
-    # /orgs/<name> or /users/<name>
     if len(parts) >= 2 and parts[0] in ("orgs", "users"):
         return parts[1], None
 
@@ -101,18 +91,7 @@ def parse_target(value: str) -> tuple[str, str | None]:
     return owner, repo
 
 
-def expand_short_url(url: str) -> str:
-    """Follow redirect for short URLs (git.io, etc.)."""
-    try:
-        r = requests.head(url, allow_redirects=True, timeout=10)
-        return r.url
-    except Exception:
-        return url
-
-
 # ===================== API HELPERS =====================
-
-
 def headers(token=None):
     h = {"Accept": "application/vnd.github+json"}
     if token:
@@ -153,11 +132,8 @@ def init_db(args):
 
 
 def scan_repo_for_secrets(owner, name, branch, token, max_files=100):
-    """Scan satu repo, return list findings."""
     findings = []
-    tree = fetch(
-        f"{API}/repos/{owner}/{name}/git/trees/{branch}?recursive=1", token
-    )
+    tree = fetch(f"{API}/repos/{owner}/{name}/git/trees/{branch}?recursive=1", token)
     if not tree or "tree" not in tree:
         return findings
 
@@ -175,8 +151,7 @@ def scan_repo_for_secrets(owner, name, branch, token, max_files=100):
     for f in suspicious[:max_files]:
         try:
             rr = requests.get(
-                f"https://raw.githubusercontent.com/{owner}/{name}/"
-                f"{branch}/{f['path']}",
+                f"https://raw.githubusercontent.com/{owner}/{name}/{branch}/{f['path']}",
                 timeout=10,
             )
             content = rr.text if rr.status_code == 200 else ""
@@ -190,16 +165,193 @@ def scan_repo_for_secrets(owner, name, branch, token, max_files=100):
                     "file": f["path"],
                     "type": label,
                     "match": m.group(0)[:80],
-                    "url": f"https://github.com/{owner}/{name}/blob/"
-                           f"{branch}/{f['path']}",
+                    "url": f"https://github.com/{owner}/{name}/blob/{branch}/{f['path']}",
                 })
                 break
     return findings
 
 
-# ===================== COMMANDS =====================
+# ===================== SELF WEB AUDIT (ATTACK) =====================
+LOCAL_HOSTS = ("localhost", "127.0.0.1", "::1", "0.0.0.0")
+WEB_UA = "GHRecon-SelfAudit/1.0"
 
 
+def is_local_url(url: str) -> bool:
+    host = urlparse(url).hostname or ""
+    return host in LOCAL_HOSTS or host.endswith(".local")
+
+
+def web_req(url, **kw):
+    kw.setdefault("timeout", 12)
+    kw.setdefault("verify", False)
+    kw.setdefault("allow_redirects", True)
+    kw.setdefault("headers", {"User-Agent": WEB_UA})
+    return requests.get(url, **kw)
+
+
+def web_guard(url: str, allow_remote: bool = False):
+    if is_local_url(url):
+        return
+    if not allow_remote:
+        console.print(
+            "[red]❌ Hanya boleh ke localhost/.local.\n"
+            "Kalau ini domain milikmu sendiri, tambahkan --i-own-this.[/red]"
+        )
+        sys.exit(1)
+    console.print(f"[yellow]⚠️ Remote target: {urlparse(url).hostname} "
+                  "(pastikan milikmu sendiri!)[/yellow]")
+
+
+def web_check_headers(base: str):
+    console.rule("[bold cyan]📋 Security Headers[/bold cyan]")
+    try:
+        r = web_req(base)
+    except Exception as e:
+        console.print(f"[red]Error: {e}[/red]")
+        return
+
+    h = {k.lower(): v for k, v in r.headers.items()}
+    expected = {
+        "strict-transport-security": "HSTS",
+        "content-security-policy": "CSP",
+        "x-content-type-options": "X-Content-Type-Options",
+        "x-frame-options": "X-Frame-Options",
+        "referrer-policy": "Referrer-Policy",
+        "permissions-policy": "Permissions-Policy",
+    }
+    t = Table(box=box.ROUNDED)
+    t.add_column("Header", style="cyan")
+    t.add_column("Status")
+    t.add_column("Value", style="dim")
+
+    score = 0
+    for k, label in expected.items():
+        if k in h:
+            score += 1
+            t.add_row(label, "[green]✅ ada[/green]", h[k][:60])
+        else:
+            t.add_row(label, "[red]❌ MISSING[/red]", "-")
+    console.print(t)
+    console.print(Panel.fit(
+        f"Score: [bold]{score}/{len(expected)}[/bold]\n"
+        f"Server: {h.get('server', '-')}\n"
+        f"X-Powered-By: {h.get('x-powered-by', '-')}\n"
+        f"Status: {r.status_code}",
+        title="Summary",
+    ))
+
+
+def web_check_tls(base: str):
+    console.rule("[bold cyan]🔐 TLS[/bold cyan]")
+    u = urlparse(base)
+    if u.scheme != "https":
+        console.print("[yellow]Bukan HTTPS, skip.[/yellow]")
+        return
+    host, port = u.hostname, u.port or 443
+    try:
+        ctx = ssl.create_default_context()
+        with socket.create_connection((host, port), timeout=10) as s:
+            with ctx.wrap_socket(s, server_hostname=host) as ss:
+                cert = ss.getpeercert()
+                console.print(Panel.fit(
+                    f"Protocol: [green]{ss.version()}[/green]\n"
+                    f"Cipher: {ss.cipher()[0] if ss.cipher() else '-'}\n"
+                    f"Issuer: {dict(x[0] for x in cert.get('issuer', []))}\n"
+                    f"Valid until: {cert.get('notAfter', '-')}",
+                    title="TLS Info",
+                ))
+    except Exception as e:
+        console.print(f"[red]TLS error: {e}[/red]")
+
+
+def web_check_exposed(base: str):
+    console.rule("[bold red]📂 Exposed Files[/bold red]")
+    paths = [
+        "/.git/HEAD", "/.env", "/config.php", "/wp-config.php",
+        "/robots.txt", "/sitemap.xml", "/backup.zip", "/db.sql",
+        "/phpinfo.php", "/.htaccess",
+    ]
+    t = Table(box=box.ROUNDED)
+    t.add_column("Path", style="cyan")
+    t.add_column("Status")
+    t.add_column("Size", style="dim")
+
+    for p in paths:
+        url = urljoin(base, p)
+        try:
+            r = web_req(url)
+            if r.status_code == 200:
+                t.add_row(p, "[red]200 OPEN[/red]", str(len(r.content)))
+            elif r.status_code in (301, 302):
+                t.add_row(p, f"[yellow]{r.status_code}[/yellow]",
+                          r.headers.get("Location", "-")[:40])
+            else:
+                t.add_row(p, f"[dim]{r.status_code}[/dim]", "-")
+        except Exception as e:
+            t.add_row(p, "[red]ERR[/red]", str(e)[:30])
+    console.print(t)
+
+
+def web_check_methods(base: str):
+    console.rule("[bold cyan]🛠️ HTTP Methods (OPTIONS)[/bold cyan]")
+    try:
+        r = requests.options(base, timeout=10, verify=False,
+                             headers={"User-Agent": WEB_UA})
+        allow = r.headers.get("Allow", r.headers.get("allow", "-"))
+        console.print(Panel.fit(
+            f"Status: {r.status_code}\nAllow: [bold]{allow}[/bold]",
+            title="OPTIONS",
+        ))
+    except Exception as e:
+        console.print(f"[red]Error: {e}[/red]")
+
+
+def web_check_cookies(base: str):
+    console.rule("[bold cyan]🍪 Cookie Flags[/bold cyan]")
+    try:
+        r = web_req(base)
+    except Exception as e:
+        console.print(f"[red]Error: {e}[/red]")
+        return
+
+    cookies = r.cookies
+    if not cookies:
+        console.print("[yellow]Tidak ada cookie di response awal.[/yellow]")
+        return
+
+    t = Table(box=box.ROUNDED)
+    for c in ("Name", "Secure", "HttpOnly", "SameSite", "Domain", "Path"):
+        t.add_column(c)
+    for c in cookies:
+        # requests cookie object; flags hanya bisa dibaca dari raw header
+        t.add_row(c.name, "-", "-", "-", c.domain or "-", c.path or "-")
+    console.print(t)
+    console.print("[dim]Catatan: cek raw Set-Cookie untuk flag lengkap.[/dim]")
+    sc = r.headers.get("Set-Cookie", "")
+    if sc:
+        console.print(Panel.fit(sc[:300], title="Set-Cookie"))
+
+
+def cmd_attack(args):
+    url = args.url
+    web_guard(url, allow_remote=args.i_own_this)
+    console.rule(f"[bold red]🎯 Self Web Audit: {url}[/bold red]")
+
+    web_check_headers(url)
+    web_check_tls(url)
+    web_check_exposed(url)
+    web_check_methods(url)
+    web_check_cookies(url)
+
+    console.print(Panel.fit(
+        "[green]Audit selesai.[/green]\n"
+        "Ini pengecekan misconfig pasif/ringan untuk web sendiri,\n"
+        "bukan exploit otomatis.",
+        title="Done",
+    ))
+
+
+# ===================== GITHUB COMMANDS =====================
 def cmd_enum(args):
     owner, repo = parse_target(args.username)
     db = init_db(args)
@@ -266,7 +418,6 @@ def cmd_secret_scan(args):
     console.rule(f"[bold red]🔐 Secret Scan: {args.username}[/bold red]")
 
     if repo:
-        # Scan single repo
         r = fetch(f"{API}/repos/{owner}/{repo}", args.token)
         if not r:
             console.print("[red]Repo tidak ditemukan[/red]")
@@ -274,9 +425,7 @@ def cmd_secret_scan(args):
         u = fetch(f"{API}/users/{r['owner']['login']}", args.token)
         tid = db.upsert_target(u) if u else None
         console.print(f"[dim]Scanning {owner}/{repo}...[/dim]")
-        findings = scan_repo_for_secrets(
-            owner, repo, r["default_branch"], args.token
-        )
+        findings = scan_repo_for_secrets(owner, repo, r["default_branch"], args.token)
         target_label = f"{owner}/{repo}"
     else:
         u = fetch(f"{API}/users/{owner}", args.token)
@@ -293,8 +442,7 @@ def cmd_secret_scan(args):
                 continue
             console.print(f"  [dim]→ {r['name']}[/dim]", end="\r")
             findings.extend(scan_repo_for_secrets(
-                r["owner"]["login"], r["name"],
-                r["default_branch"], args.token
+                r["owner"]["login"], r["name"], r["default_branch"], args.token
             ))
         target_label = owner
 
@@ -423,7 +571,6 @@ def cmd_dork(args):
 
 
 def cmd_batch(args):
-    """Batch mode: baca list URL dari file."""
     path = Path(args.file)
     if not path.exists():
         console.print(f"[red]File tidak ada: {path}[/red]")
@@ -608,11 +755,9 @@ def cmd_loot(args):
 
 
 # ===================== MAIN =====================
-
-
 def main():
     p = argparse.ArgumentParser(
-        description="🕵️ GH-Recon v3 — GitHub Recon (authorized only)",
+        description="🕵️ GH-Recon v4 — GitHub Recon + Self Web Audit",
     )
     p.add_argument("--token", help="GitHub token")
     p.add_argument("--db", help="Path loot.db (default: loot.db)")
@@ -661,9 +806,16 @@ def main():
     lt.add_argument("--output", help="Output file")
     lt.set_defaults(func=cmd_loot)
 
+    at = sub.add_parser("attack", help="Audit website sendiri (localhost/domain sendiri)")
+    at.add_argument("url", help="URL website sendiri, misal http://localhost:8000")
+    at.add_argument("--i-own-this", action="store_true",
+                    help="Konfirmasi kamu pemilik domain remote")
+    at.set_defaults(func=cmd_attack)
+
     args = p.parse_args()
     args.func(args)
 
 
 if __name__ == "__main__":
     main()
+EOF
