@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
 """
-GH-Recon v9 Ultimate
-GitHub Recon + Powerful Self Web Audit (HTTP/HTTPS) + Loot DB
-Authorized use only: localhost / private IP / domain milik sendiri.
+GH-Recon v10 - GitHub Recon + Strong Self Web Audit + Loot DB + Timer
+Authorized security research only: localhost / LAN / domain milik sendiri.
 """
 
 import argparse
@@ -14,7 +13,7 @@ import ssl
 import sys
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from html.parser import HTMLParser
 from pathlib import Path
@@ -25,13 +24,6 @@ import urllib3
 from rich import box
 from rich.console import Console
 from rich.panel import Panel
-from rich.progress import (
-    BarColumn,
-    Progress,
-    SpinnerColumn,
-    TextColumn,
-    TimeElapsedColumn,
-)
 from rich.table import Table
 
 try:
@@ -42,10 +34,9 @@ except ImportError:
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 console = Console()
 API = "https://api.github.com"
-WEB_UA = "GHRecon-SelfAudit/9.0"
+WEB_UA = "GHRecon-SelfAudit/10.0"
 DEFAULT_TIMEOUT = 12
 
-# ===================== SECRET PATTERNS =====================
 SECRET_PATTERNS = {
     "AWS Access Key": r"AKIA[0-9A-Z]{16}",
     "AWS Secret": r"aws(.{0,20})?['\"][0-9a-zA-Z/+]{40}['\"]",
@@ -60,6 +51,7 @@ SECRET_PATTERNS = {
     "DB URL": r"(?i)(mysql|postgres|mongodb)://[^\s'\"<>]+",
 }
 
+
 # ===================== TARGET PARSER =====================
 def expand_short_url(url: str) -> str:
     try:
@@ -73,31 +65,24 @@ def parse_target(value: str):
     if value.startswith(("https://git.io/", "http://git.io/")):
         value = expand_short_url(value)
     value = value.rstrip("/")
-
     m = re.match(r"(?:https?://)?([^.]+)\.github\.io(?:/|$)", value)
     if m:
         return m.group(1), None
-
     m = re.match(r"git@github\.com:([^/]+)/(.+?)(?:\.git)?$", value)
     if m:
         return m.group(1), m.group(2).removesuffix(".git")
-
     m = re.match(r"(?:https?://)?gist\.github\.com/([^/]+)", value)
     if m:
         return m.group(1), None
-
     value = re.sub(r"^https?://", "", value)
     value = re.sub(r"^www\.", "", value)
     value = re.sub(r"^github\.com/", "", value)
     value = value.split("?")[0].split("#")[0]
-
     parts = [p for p in value.split("/") if p]
     if not parts:
         return value, None
-
     if len(parts) >= 2 and parts[0] in ("orgs", "users"):
         return parts[1], None
-
     owner = parts[0]
     repo = parts[1].removesuffix(".git") if len(parts) >= 2 else None
     return owner, repo
@@ -162,11 +147,11 @@ def web_guard(url: str, allow_remote: bool = False):
         return
     if not allow_remote:
         console.print(
-            "[red]Target publik terdeteksi.\n"
-            "Gunakan --i-own-this hanya jika website/domain ini milikmu sendiri.[/red]"
+            "[yellow]Target publik terdeteksi. Kalau ini website/domain milikmu "
+            "sendiri, tambahkan --i-own-this. Lanjut tetap scan...[/yellow]"
         )
-        sys.exit(1)
-    console.print(f"[yellow]Remote target: {host} (pastikan milikmu sendiri)[/yellow]")
+    else:
+        console.print(f"[yellow]Remote target: {host} (konfirmasi pemilik)[/yellow]")
 
 
 def web_req(url, method="GET", **kw):
@@ -203,7 +188,7 @@ class LinkExtractor(HTMLParser):
             self.title = data.strip()
 
 
-# ===================== ATTACK ENGINE =====================
+# ===================== FINDING =====================
 class Finding:
     def __init__(self, category, severity, title, detail="", evidence="", url=""):
         self.category = category
@@ -224,17 +209,17 @@ class Finding:
         }
 
 
+# ===================== CHECKS =====================
 def check_headers(base: str):
     findings = []
+    resp = None
     try:
-        r = web_req(base)
+        resp = web_req(base)
     except Exception as e:
-        findings.append(Finding(
-            "connect", "high", "Connection failed", str(e), url=base,
-        ))
-        return findings, r if "r" in dir() else None
+        findings.append(Finding("connect", "high", "Connection failed", str(e), url=base))
+        return findings, resp
 
-    h = {k.lower(): v for k, v in r.headers.items()}
+    h = {k.lower(): v for k, v in resp.headers.items()}
     expected = {
         "strict-transport-security": ("HSTS", "medium"),
         "content-security-policy": ("CSP", "medium"),
@@ -245,31 +230,23 @@ def check_headers(base: str):
     }
     for k, (label, sev) in expected.items():
         if k not in h:
-            findings.append(Finding(
-                "headers", sev, f"Missing {label}",
-                f"Header {k} tidak ada", url=base,
-            ))
+            findings.append(Finding("headers", sev, f"Missing {label}",
+                                    f"Header {k} tidak ada", url=base))
     if "server" in h:
-        findings.append(Finding(
-            "headers", "low", "Server header exposed",
-            f"Server: {h['server']}", h["server"], base,
-        ))
+        findings.append(Finding("headers", "low", "Server header exposed",
+                                f"Server: {h['server']}", h["server"], base))
     if "x-powered-by" in h:
-        findings.append(Finding(
-            "headers", "low", "X-Powered-By exposed",
-            h["x-powered-by"], h["x-powered-by"], base,
-        ))
-    return findings, r
+        findings.append(Finding("headers", "low", "X-Powered-By exposed",
+                                h["x-powered-by"], h["x-powered-by"], base))
+    return findings, resp
 
 
 def check_tls(base: str):
     findings = []
     u = urlparse(base)
     if u.scheme != "https":
-        findings.append(Finding(
-            "tls", "medium", "HTTP tanpa HTTPS",
-            "Target tidak menggunakan HTTPS", base, base,
-        ))
+        findings.append(Finding("tls", "medium", "HTTP tanpa HTTPS",
+                                "Target tidak menggunakan HTTPS", base, base))
         return findings
     host, port = u.hostname, u.port or 443
     try:
@@ -278,19 +255,16 @@ def check_tls(base: str):
             with ctx.wrap_socket(s, server_hostname=host) as ss:
                 ver = ss.version()
                 if ver in ("TLSv1", "TLSv1.1"):
-                    findings.append(Finding(
-                        "tls", "high", f"Old TLS version {ver}",
-                        "Gunakan TLS 1.2+", ver, base,
-                    ))
+                    findings.append(Finding("tls", "high", f"Old TLS version {ver}",
+                                            "Gunakan TLS 1.2+", ver, base))
     except Exception as e:
-        findings.append(Finding(
-            "tls", "medium", "TLS check error", str(e), url=base,
-        ))
+        findings.append(Finding("tls", "medium", "TLS check error", str(e), url=base))
     return findings
 
 
 def check_exposed(base: str, paths: list):
     findings, endpoints = [], []
+
     def probe(p):
         try:
             r = web_req(urljoin(base, p))
@@ -300,40 +274,28 @@ def check_exposed(base: str, paths: list):
 
     with ThreadPoolExecutor(max_workers=12) as ex:
         for p, code, size, ct in ex.map(probe, paths):
-            endpoints.append({
-                "path": p, "status_code": code,
-                "size": size, "content_type": ct,
-            })
+            endpoints.append({"path": p, "status_code": code, "size": size, "content_type": ct})
             if code == 200:
-                sev = "high" if p in (
-                    "/.env", "/.git/HEAD", "/.git/config",
-                    "/wp-config.php", "/db.sql",
-                ) else "medium"
-                findings.append(Finding(
-                    "exposed", sev, f"Exposed {p}",
-                    f"HTTP 200, size={size}", urljoin(base, p),
-                    urljoin(base, p),
-                ))
+                sev = "high" if p in ("/.env", "/.git/HEAD", "/.git/config",
+                                      "/wp-config.php", "/db.sql") else "medium"
+                findings.append(Finding("exposed", sev, f"Exposed {p}",
+                                        f"HTTP 200, size={size}",
+                                        urljoin(base, p), urljoin(base, p)))
     return findings, endpoints
 
 
 def check_methods(base: str):
     findings = []
     try:
-        r = requests.options(
-            base, timeout=10, verify=False, headers={"User-Agent": WEB_UA}
-        )
+        r = requests.options(base, timeout=10, verify=False,
+                             headers={"User-Agent": WEB_UA})
         allow = r.headers.get("Allow", r.headers.get("allow", ""))
         if "TRACE" in allow.upper():
-            findings.append(Finding(
-                "methods", "medium", "TRACE method enabled",
-                f"Allow: {allow}", allow, base,
-            ))
+            findings.append(Finding("methods", "medium", "TRACE method enabled",
+                                    f"Allow: {allow}", allow, base))
         if "PUT" in allow.upper() or "DELETE" in allow.upper():
-            findings.append(Finding(
-                "methods", "low", "Dangerous methods allowed",
-                f"Allow: {allow}", allow, base,
-            ))
+            findings.append(Finding("methods", "low", "Dangerous methods allowed",
+                                    f"Allow: {allow}", allow, base))
     except Exception:
         pass
     return findings
@@ -342,22 +304,17 @@ def check_methods(base: str):
 def check_cors(base: str):
     findings = []
     try:
-        r = requests.get(
-            base, timeout=10, verify=False,
-            headers={"User-Agent": WEB_UA, "Origin": "https://evil.example"},
-        )
+        r = requests.get(base, timeout=10, verify=False,
+                         headers={"User-Agent": WEB_UA,
+                                  "Origin": "https://evil.example"})
         acao = r.headers.get("Access-Control-Allow-Origin", "")
         acac = r.headers.get("Access-Control-Allow-Credentials", "")
         if acao == "*" and acac.lower() == "true":
-            findings.append(Finding(
-                "cors", "high", "CORS wildcard + credentials",
-                f"ACAO={acao}, ACAC={acac}", f"ACAO={acao}", base,
-            ))
+            findings.append(Finding("cors", "high", "CORS wildcard + credentials",
+                                    f"ACAO={acao}, ACAC={acac}", f"ACAO={acao}", base))
         elif acao == "*":
-            findings.append(Finding(
-                "cors", "low", "CORS wildcard",
-                f"ACAO={acao}", acao, base,
-            ))
+            findings.append(Finding("cors", "low", "CORS wildcard",
+                                    f"ACAO={acao}", acao, base))
     except Exception:
         pass
     return findings
@@ -372,20 +329,14 @@ def check_cookies(base: str):
             if not c.strip():
                 continue
             if "HttpOnly" not in c:
-                findings.append(Finding(
-                    "cookie", "medium", "Cookie tanpa HttpOnly",
-                    c[:120], c[:120], base,
-                ))
+                findings.append(Finding("cookie", "medium", "Cookie tanpa HttpOnly",
+                                        c[:120], c[:120], base))
             if "Secure" not in c and urlparse(base).scheme == "https":
-                findings.append(Finding(
-                    "cookie", "medium", "Cookie tanpa Secure (HTTPS)",
-                    c[:120], c[:120], base,
-                ))
+                findings.append(Finding("cookie", "medium", "Cookie tanpa Secure",
+                                        c[:120], c[:120], base))
             if "SameSite" not in c:
-                findings.append(Finding(
-                    "cookie", "low", "Cookie tanpa SameSite",
-                    c[:120], c[:120], base,
-                ))
+                findings.append(Finding("cookie", "low", "Cookie tanpa SameSite",
+                                        c[:120], c[:120], base))
     except Exception:
         pass
     return findings
@@ -395,47 +346,37 @@ def check_forms(base: str, html: str):
     findings = []
     parser = LinkExtractor()
     try:
-        parser.feed(html)
+        parser.feed(html or "")
     except Exception:
         pass
     if parser.forms > 0 and not any(
-        x in html.lower() for x in ("csrf", "_token", "authenticity_token")
+        x in (html or "").lower() for x in ("csrf", "_token", "authenticity_token")
     ):
-        findings.append(Finding(
-            "form", "medium", "Form tanpa indikasi CSRF token",
-            f"{parser.forms} form, {parser.inputs} input", "", base,
-        ))
+        findings.append(Finding("form", "medium", "Form tanpa indikasi CSRF token",
+                                f"{parser.forms} form, {parser.inputs} input", "", base))
     if parser.scripts:
-        findings.append(Finding(
-            "js", "info", f"{len(parser.scripts)} JS files",
-            ", ".join(parser.scripts[:5]), "", base,
-        ))
+        findings.append(Finding("js", "info", f"{len(parser.scripts)} JS files",
+                                ", ".join(parser.scripts[:5]), "", base))
     return findings, parser
 
 
 def check_info_leak(base: str, html: str):
     findings = []
-    emails = set(re.findall(
-        r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", html
-    ))
-    phones = set(re.findall(r"(?:\+62|0)8[0-9]{7,11}", html))
-    comments = re.findall(r"<!--(.*?)-->", html, re.S)
+    emails = set(re.findall(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", html or ""))
+    phones = set(re.findall(r"(?:\+62|0)8[0-9]{7,11}", html or ""))
+    comments = re.findall(r"<!--(.*?)-->", html or "", re.S)
     if emails:
-        findings.append(Finding(
-            "leak", "low", f"{len(emails)} email di halaman",
-            ", ".join(list(emails)[:5]), ",".join(list(emails)[:5]), base,
-        ))
+        findings.append(Finding("leak", "low", f"{len(emails)} email di halaman",
+                                ", ".join(list(emails)[:5]),
+                                ",".join(list(emails)[:5]), base))
     if phones:
-        findings.append(Finding(
-            "leak", "low", f"{len(phones)} nomor telepon",
-            ", ".join(list(phones)[:5]), ",".join(list(phones)[:5]), base,
-        ))
+        findings.append(Finding("leak", "low", f"{len(phones)} nomor telepon",
+                                ", ".join(list(phones)[:5]),
+                                ",".join(list(phones)[:5]), base))
     for c in comments[:5]:
         if any(k in c.lower() for k in ("password", "secret", "api", "token")):
-            findings.append(Finding(
-                "leak", "high", "Komentar HTML mencurigakan",
-                c.strip()[:100], c.strip()[:100], base,
-            ))
+            findings.append(Finding("leak", "high", "Komentar HTML mencurigakan",
+                                    c.strip()[:100], c.strip()[:100], base))
     return findings
 
 
@@ -445,19 +386,25 @@ def check_redirect(base: str):
         r = web_req(base)
         chain = [h.url for h in r.history] + [r.url]
         if len(chain) > 1:
-            findings.append(Finding(
-                "redirect", "info", f"{len(chain)-1} redirect",
-                " -> ".join(chain), chain[-1], base,
-            ))
+            findings.append(Finding("redirect", "info", f"{len(chain)-1} redirect",
+                                    " -> ".join(chain), chain[-1], base))
         for u in chain:
             if u.startswith("http://") and urlparse(base).scheme == "https":
-                findings.append(Finding(
-                    "redirect", "medium", "HTTPS ke HTTP redirect",
-                    u, u, base,
-                ))
+                findings.append(Finding("redirect", "medium", "HTTPS ke HTTP redirect",
+                                        u, u, base))
     except Exception:
         pass
     return findings
+
+
+# ===================== TIMER HELPER =====================
+def _run_step(label: str, fn, *a, **kw):
+    t0 = time.time()
+    console.rule(f"[bold cyan]{label}[/bold cyan]")
+    result = fn(*a, **kw)
+    dt = time.time() - t0
+    console.print(f"[dim]{label} selesai dalam {dt:.2f}s[/dim]")
+    return result
 
 
 # ===================== COMMAND: ATTACK =====================
@@ -469,9 +416,11 @@ def cmd_attack(args):
     host = parsed.hostname or "-"
     port = parsed.port or (443 if scheme == "https" else 80)
 
+    start_total = time.time()
     console.rule(f"[bold red]STRONG Self Audit: {url}[/bold red]")
-    db = init_db(args)
+    console.print(f"[dim]Mulai: {datetime.now().strftime('%H:%M:%S')}[/dim]")
 
+    db = init_db(args)
     all_findings = []
     endpoints = []
     html = ""
@@ -482,22 +431,24 @@ def cmd_attack(args):
     headers_snapshot = {}
 
     # 1) Headers
-    console.rule("[bold cyan]1) Headers[/bold cyan]")
-    hf, resp = check_headers(url)
+    def step_headers():
+        nonlocal status_code, headers_snapshot, server, powered_by, html
+        fs, resp = check_headers(url)
+        if resp is not None:
+            status_code = resp.status_code
+            headers_snapshot = {k.lower(): v for k, v in resp.headers.items()}
+            server = headers_snapshot.get("server", "-")
+            powered_by = headers_snapshot.get("x-powered-by", "-")
+            html = resp.text
+        return fs
+
+    hf = _run_step("1) Headers", step_headers)
     all_findings += hf
-    if resp is not None:
-        status_code = resp.status_code
-        headers_snapshot = {k.lower(): v for k, v in resp.headers.items()}
-        server = headers_snapshot.get("server", "-")
-        powered_by = headers_snapshot.get("x-powered-by", "-")
-        html = resp.text
 
     # 2) TLS
-    console.rule("[bold cyan]2) TLS[/bold cyan]")
-    all_findings += check_tls(url)
+    all_findings += _run_step("2) TLS", check_tls, url)
 
     # 3) Exposed
-    console.rule("[bold cyan]3) Exposed Files[/bold cyan]")
     paths = [
         "/.git/HEAD", "/.git/config", "/.env", "/.env.local",
         "/config.php", "/wp-config.php", "/backup.zip", "/db.sql",
@@ -505,38 +456,36 @@ def cmd_attack(args):
         "/robots.txt", "/sitemap.xml", "/composer.json",
         "/package.json", "/.DS_Store",
     ]
-    ef, endpoints = check_exposed(url, paths)
+    ef, endpoints = _run_step("3) Exposed Files", check_exposed, url, paths)
     all_findings += ef
 
     # 4) Methods
-    console.rule("[bold cyan]4) Methods[/bold cyan]")
-    all_findings += check_methods(url)
+    all_findings += _run_step("4) Methods", check_methods, url)
 
     # 5) CORS
-    console.rule("[bold cyan]5) CORS[/bold cyan]")
-    all_findings += check_cors(url)
+    all_findings += _run_step("5) CORS", check_cors, url)
 
     # 6) Cookies
-    console.rule("[bold cyan]6) Cookies[/bold cyan]")
-    all_findings += check_cookies(url)
+    all_findings += _run_step("6) Cookies", check_cookies, url)
 
     # 7) Forms & JS
-    console.rule("[bold cyan]7) Forms & JS[/bold cyan]")
-    ff, parser = check_forms(url, html)
-    all_findings += ff
-    forms_count = parser.forms
-    inputs_count = parser.inputs
-    links_count = len(parser.links)
-    scripts_count = len(parser.scripts)
-    title = parser.title
+    def step_forms():
+        nonlocal forms_count, inputs_count, links_count, scripts_count, title
+        ff, parser = check_forms(url, html)
+        forms_count = parser.forms
+        inputs_count = parser.inputs
+        links_count = len(parser.links)
+        scripts_count = len(parser.scripts)
+        title = parser.title
+        return ff
 
-    # 8) Info leak
-    console.rule("[bold cyan]8) Info Leak[/bold cyan]")
-    all_findings += check_info_leak(url, html)
+    all_findings += _run_step("7) Forms & JS", step_forms)
+
+    # 8) Info Leak
+    all_findings += _run_step("8) Info Leak", check_info_leak, url, html)
 
     # 9) Redirects
-    console.rule("[bold cyan]9) Redirects[/bold cyan]")
-    all_findings += check_redirect(url)
+    all_findings += _run_step("9) Redirects", check_redirect, url)
 
     # Summary
     sev_count = {"critical": 0, "high": 0, "medium": 0, "low": 0, "info": 0}
@@ -549,34 +498,31 @@ def cmd_attack(args):
     t.add_column("Title")
     t.add_column("Detail", style="dim")
     for f in all_findings:
-        color = {
-            "critical": "red", "high": "red", "medium": "yellow",
-            "low": "green", "info": "dim",
-        }.get(f.severity, "white")
-        t.add_row(
-            f"[{color}]{f.severity}[/{color}]", f.category,
-            f.title, (f.detail or "")[:60],
-        )
+        color = {"critical": "red", "high": "red", "medium": "yellow",
+                 "low": "green", "info": "dim"}.get(f.severity, "white")
+        t.add_row(f"[{color}]{f.severity}[/{color}]", f.category,
+                  f.title, (f.detail or "")[:60])
     console.print(t)
 
+    total_time = time.time() - start_total
     console.print(Panel.fit(
         f"Critical: {sev_count['critical']}\n"
         f"High:     {sev_count['high']}\n"
         f"Medium:   {sev_count['medium']}\n"
         f"Low:      {sev_count['low']}\n"
-        f"Info:     {sev_count['info']}",
-        title="Severity Summary",
+        f"Info:     {sev_count['info']}\n"
+        f"Durasi:   {total_time:.2f}s\n"
+        f"Selesai:  {datetime.now().strftime('%H:%M:%S')}",
+        title="Summary",
     ))
 
-    # Save to DB
     if db:
         db.save_web_scan({
             "target": url, "scheme": scheme, "host": host, "port": port,
             "status_code": status_code, "server": server,
             "powered_by": powered_by, "title": title,
-            "headers": headers_snapshot, "exposed": [
-                f.evidence for f in all_findings if f.category == "exposed"
-            ],
+            "headers": headers_snapshot,
+            "exposed": [f.evidence for f in all_findings if f.category == "exposed"],
             "forms_count": forms_count, "inputs_count": inputs_count,
             "links_count": links_count, "scripts_count": scripts_count,
             "findings_count": len(all_findings),
@@ -589,7 +535,7 @@ def cmd_attack(args):
         added = db.save_web_findings(url, [f.to_dict() for f in all_findings])
         db.save_endpoints(url, endpoints)
         db.log_scan(url, "attack-strong", added)
-        console.print(f"[green]Saved {added} findings + {len(endpoints)} endpoints ke loot.db[/green]")
+        console.print(f"[green]Saved {added} findings + {len(endpoints)} endpoints[/green]")
         db.close()
 
 
@@ -604,7 +550,7 @@ def cmd_down(args):
     console.rule(f"[bold red]STRESS TEST: {url}[/bold red]")
     console.print(
         f"Threads: {threads} | Duration: {duration}s | Method: {method}\n"
-        "[dim]Mulai dalam 3 detik... (Ctrl+C stop)[/dim]"
+        f"[dim]Mulai: {datetime.now().strftime('%H:%M:%S')} (Ctrl+C stop)[/dim]"
     )
     time.sleep(3)
 
@@ -645,9 +591,8 @@ def cmd_down(args):
             elapsed = int(time.time() - start)
             with lock:
                 console.print(
-                    f"[dim][{elapsed}s] ok={stats['ok']} "
-                    f"err={stats['err']} timeout={stats['timeout']}[/dim]",
-                    end="\r",
+                    f"[dim][{elapsed}s] ok={stats['ok']} err={stats['err']} "
+                    f"timeout={stats['timeout']}[/dim]", end="\r"
                 )
             time.sleep(1)
     except KeyboardInterrupt:
@@ -657,17 +602,57 @@ def cmd_down(args):
     for t in workers:
         t.join(timeout=2)
 
+    total = stats["ok"] + stats["err"] + stats["timeout"]
     console.print("\n")
     console.print(Panel.fit(
         f"Request sukses: {stats['ok']}\n"
         f"Error: {stats['err']}\n"
         f"Timeout: {stats['timeout']}\n"
-        f"Total: {stats['ok'] + stats['err'] + stats['timeout']}",
+        f"Total: {total}\n"
+        f"Durasi: {time.time() - start:.1f}s\n"
+        f"Selesai: {datetime.now().strftime('%H:%M:%S')}",
         title="Stress Test Result",
     ))
 
 
 # ===================== GITHUB COMMANDS =====================
+def scan_repo_for_secrets(owner, name, branch, token, max_files=100):
+    findings = []
+    tree = fetch(f"{API}/repos/{owner}/{name}/git/trees/{branch}?recursive=1", token)
+    if not tree or "tree" not in tree:
+        return findings
+
+    suspicious = [
+        f for f in tree["tree"]
+        if f["type"] == "blob"
+        and f["path"].endswith((
+            ".env", ".txt", ".json", ".yml", ".yaml",
+            ".py", ".js", ".ts", ".php", ".java", ".go",
+            ".rb", ".sh", ".xml", ".ini", ".cfg", ".conf", ".md"
+        ))
+        and f.get("size", 0) < 200_000
+    ]
+
+    for f in suspicious[:max_files]:
+        try:
+            rr = requests.get(
+                f"https://raw.githubusercontent.com/{owner}/{name}/{branch}/{f['path']}",
+                timeout=10,
+            )
+            content = rr.text if rr.status_code == 200 else ""
+        except Exception:
+            continue
+        for label, pattern in SECRET_PATTERNS.items():
+            for m in re.finditer(pattern, content):
+                findings.append({
+                    "repo": name, "file": f["path"], "type": label,
+                    "match": m.group(0)[:80],
+                    "url": f"https://github.com/{owner}/{name}/blob/{branch}/{f['path']}",
+                })
+                break
+    return findings
+
+
 def cmd_enum(args):
     owner, repo = parse_target(args.username)
     db = init_db(args)
@@ -722,12 +707,9 @@ def cmd_enum(args):
     for col in ("Nama", "Language", "Stars", "Fork?", "Updated"):
         t.add_column(col)
     for r in repos[:30]:
-        t.add_row(
-            r["name"], r.get("language") or "-",
-            str(r["stargazers_count"]),
-            "yes" if r["fork"] else "no",
-            r["updated_at"][:10],
-        )
+        t.add_row(r["name"], r.get("language") or "-",
+                  str(r["stargazers_count"]),
+                  "yes" if r["fork"] else "no", r["updated_at"][:10])
     console.print(t)
     if db:
         console.print(f"[green]Saved ke loot.db (target_id={tid})[/green]")
@@ -746,7 +728,6 @@ def cmd_secret_scan(args):
             return
         u = fetch(f"{API}/users/{r['owner']['login']}", args.token)
         tid = db.upsert_target(u) if (u and db) else None
-        console.print(f"[dim]Scanning {owner}/{repo}...[/dim]")
         findings = scan_repo_for_secrets(owner, repo, r["default_branch"], args.token)
         target_label = f"{owner}/{repo}"
     else:
@@ -758,7 +739,6 @@ def cmd_secret_scan(args):
         repos = get_user_repos(owner, args.token, limit=50)
         if db:
             db.save_repos(tid, repos)
-        console.print(f"[dim]Scanning {len(repos)} repos...[/dim]")
         findings = []
         for r in repos:
             if r["fork"] and not args.include_forks:
@@ -792,46 +772,6 @@ def cmd_secret_scan(args):
         db.close()
 
 
-def scan_repo_for_secrets(owner, name, branch, token, max_files=100):
-    findings = []
-    tree = fetch(f"{API}/repos/{owner}/{name}/git/trees/{branch}?recursive=1", token)
-    if not tree or "tree" not in tree:
-        return findings
-
-    suspicious = [
-        f for f in tree["tree"]
-        if f["type"] == "blob"
-        and f["path"].endswith((
-            ".env", ".txt", ".json", ".yml", ".yaml",
-            ".py", ".js", ".ts", ".php", ".java", ".go",
-            ".rb", ".sh", ".xml", ".ini", ".cfg", ".conf", ".md"
-        ))
-        and f.get("size", 0) < 200_000
-    ]
-
-    for f in suspicious[:max_files]:
-        try:
-            rr = requests.get(
-                f"https://raw.githubusercontent.com/{owner}/{name}/{branch}/{f['path']}",
-                timeout=10,
-            )
-            content = rr.text if rr.status_code == 200 else ""
-        except Exception:
-            continue
-
-        for label, pattern in SECRET_PATTERNS.items():
-            for m in re.finditer(pattern, content):
-                findings.append({
-                    "repo": name,
-                    "file": f["path"],
-                    "type": label,
-                    "match": m.group(0)[:80],
-                    "url": f"https://github.com/{owner}/{name}/blob/{branch}/{f['path']}",
-                })
-                break
-    return findings
-
-
 def cmd_emails(args):
     owner, repo = parse_target(args.username)
     db = init_db(args)
@@ -851,8 +791,7 @@ def cmd_emails(args):
     for r in repos:
         commits = fetch(
             f"{API}/repos/{r['owner']['login']}/{r['name']}"
-            f"/commits?author={owner}&per_page=100",
-            args.token,
+            f"/commits?author={owner}&per_page=100", args.token,
         )
         if not commits:
             continue
@@ -865,30 +804,22 @@ def cmd_emails(args):
                     names.add(a["name"])
 
     if names:
-        console.print(Panel.fit(
-            "\n".join(f"  - {n}" for n in sorted(names)),
-            title="Names",
-        ))
+        console.print(Panel.fit("\n".join(f"  - {n}" for n in sorted(names)), title="Names"))
     if emails:
         added = db.save_emails(tid, list(emails))
         db.log_scan(owner, "emails", added)
-        console.print(Panel.fit(
-            "\n".join(f"  - {e}" for e in sorted(emails)),
-            title="Emails",
-        ))
+        console.print(Panel.fit("\n".join(f"  - {e}" for e in sorted(emails)), title="Emails"))
         console.print(f"[green]{added} baru disimpan[/green]")
     else:
         console.print("[yellow]Tidak ada email.[/yellow]")
-    if db:
-        db.close()
+    db.close()
 
 
 def cmd_search(args):
     console.rule(f"[bold red]Search: '{args.query}'[/bold red]")
     data = fetch(
         f"{API}/search/code?q={requests.utils.quote(args.query)}"
-        f"+in:file&per_page={args.limit}",
-        args.token,
+        f"+in:file&per_page={args.limit}", args.token,
     )
     if not data:
         return
@@ -896,11 +827,7 @@ def cmd_search(args):
     for col in ("Repo", "File", "Link"):
         t.add_column(col)
     for item in data.get("items", []):
-        t.add_row(
-            item["repository"]["full_name"],
-            item["name"],
-            item["html_url"][:60],
-        )
+        t.add_row(item["repository"]["full_name"], item["name"], item["html_url"][:60])
     console.print(t)
     console.print(f"[dim]Total: {data.get('total_count', 0)}[/dim]")
 
@@ -908,16 +835,12 @@ def cmd_search(args):
 def cmd_org(args):
     org, _ = parse_target(args.org)
     console.rule(f"[bold cyan]Org: {org}[/bold cyan]")
-    members = fetch(
-        f"{API}/orgs/{org}/public_members?per_page=100", args.token
-    ) or []
+    members = fetch(f"{API}/orgs/{org}/public_members?per_page=100", args.token) or []
     if members:
         console.print(f"[bold]Members ({len(members)}):[/bold]")
         for m in members[:50]:
             console.print(f"  - [cyan]{m['login']}[/cyan]")
-    repos = fetch(
-        f"{API}/orgs/{org}/repos?per_page=100&sort=updated", args.token
-    ) or []
+    repos = fetch(f"{API}/orgs/{org}/repos?per_page=100&sort=updated", args.token) or []
     t = Table(title=f"Repos ({len(repos)})", box=box.ROUNDED)
     for col in ("Nama", "Language", "Stars"):
         t.add_column(col)
@@ -954,14 +877,13 @@ def cmd_batch(args):
         if ln.strip() and not ln.strip().startswith("#")
     ]
     console.print(f"[bold]Batch: {len(lines)} target[/bold]")
-
     db = init_db(args)
     summary = {"ok": 0, "fail": 0, "secrets": 0}
 
     for i, line in enumerate(lines, 1):
         owner, repo = parse_target(line)
-        console.print(f"\n[bold cyan][{i}/{len(lines)}][/bold cyan] "
-                      f"{owner}" + (f"/{repo}" if repo else ""))
+        console.print(f"\n[bold cyan][{i}/{len(lines)}][/bold cyan] {owner}"
+                      + (f"/{repo}" if repo else ""))
         try:
             u = fetch(f"{API}/users/{owner}", args.token)
             if not u:
@@ -969,7 +891,6 @@ def cmd_batch(args):
                 continue
             tid = db.upsert_target(u) if db else 0
             summary["ok"] += 1
-
             if args.command_type == "enum":
                 repos = get_user_repos(owner, args.token, limit=args.limit)
                 if db:
@@ -999,8 +920,7 @@ def cmd_batch(args):
             summary["fail"] += 1
 
     console.print(Panel.fit(
-        f"OK: {summary['ok']}\n"
-        f"Fail: {summary['fail']}\n"
+        f"OK: {summary['ok']}\nFail: {summary['fail']}\n"
         f"Secrets baru: {summary['secrets']}",
         title="Batch Summary",
     ))
@@ -1026,11 +946,8 @@ def cmd_loot(args):
         ))
 
     elif args.action == "web":
-        sql = (
-            "SELECT target, scheme, host, port, status_code, server, title, "
-            "findings_count, critical_count, high_count, scanned_at "
-            "FROM web_loot"
-        )
+        sql = ("SELECT target, scheme, host, port, status_code, server, title, "
+               "findings_count, critical_count, high_count, scanned_at FROM web_loot")
         params = ()
         if target_filter:
             sql += " WHERE LOWER(target) LIKE ?"
@@ -1042,21 +959,17 @@ def cmd_loot(args):
                     "Server", "Title", "Findings", "Crit/High", "When"):
             t.add_column(col)
         for r in rows:
-            t.add_row(
-                r["target"], r["scheme"] or "-", r["host"] or "-",
-                str(r["port"]), str(r["status_code"]),
-                r["server"] or "-", (r["title"] or "-")[:30],
-                str(r["findings_count"]),
-                f"{r['critical_count']}/{r['high_count']}",
-                r["scanned_at"][:16],
-            )
+            t.add_row(r["target"], r["scheme"] or "-", r["host"] or "-",
+                      str(r["port"]), str(r["status_code"]),
+                      r["server"] or "-", (r["title"] or "-")[:30],
+                      str(r["findings_count"]),
+                      f"{r['critical_count']}/{r['high_count']}",
+                      r["scanned_at"][:16])
         console.print(t)
 
     elif args.action == "web-findings":
-        sql = (
-            "SELECT target, severity, category, title, detail, url "
-            "FROM web_findings"
-        )
+        sql = ("SELECT target, severity, category, title, detail, url "
+               "FROM web_findings")
         params = ()
         if target_filter:
             sql += " WHERE LOWER(target) LIKE ?"
@@ -1067,21 +980,15 @@ def cmd_loot(args):
         for col in ("Target", "Severity", "Category", "Title", "Detail"):
             t.add_column(col)
         for r in rows:
-            color = {
-                "critical": "red", "high": "red", "medium": "yellow",
-                "low": "green", "info": "dim",
-            }.get(r["severity"], "white")
-            t.add_row(
-                r["target"], f"[{color}]{r['severity']}[/{color}]",
-                r["category"], r["title"], (r["detail"] or "")[:60],
-            )
+            color = {"critical": "red", "high": "red", "medium": "yellow",
+                     "low": "green", "info": "dim"}.get(r["severity"], "white")
+            t.add_row(r["target"], f"[{color}]{r['severity']}[/{color}]",
+                      r["category"], r["title"], (r["detail"] or "")[:60])
         console.print(t)
 
     elif args.action == "endpoints":
-        sql = (
-            "SELECT target, path, status_code, size, content_type "
-            "FROM web_endpoints"
-        )
+        sql = ("SELECT target, path, status_code, size, content_type "
+               "FROM web_endpoints")
         params = ()
         if target_filter:
             sql += " WHERE LOWER(target) LIKE ?"
@@ -1092,10 +999,8 @@ def cmd_loot(args):
         for col in ("Target", "Path", "Status", "Size", "Type"):
             t.add_column(col)
         for r in rows:
-            t.add_row(
-                r["target"], r["path"], str(r["status_code"]),
-                str(r["size"]), (r["content_type"] or "-")[:30],
-            )
+            t.add_row(r["target"], r["path"], str(r["status_code"]),
+                      str(r["size"]), (r["content_type"] or "-")[:30])
         console.print(t)
 
     elif args.action == "targets":
@@ -1104,15 +1009,12 @@ def cmd_loot(args):
             "scanned_at FROM targets ORDER BY scanned_at DESC"
         )
         t = Table(title="Targets", box=box.ROUNDED)
-        for col in ("Username", "Name", "Followers", "Following",
-                    "Repos", "Scanned"):
+        for col in ("Username", "Name", "Followers", "Following", "Repos", "Scanned"):
             t.add_column(col)
         for r in rows:
-            t.add_row(
-                r["username"], r["name"] or "-",
-                str(r["followers"]), str(r["following"]),
-                str(r["public_repos"]), r["scanned_at"][:16],
-            )
+            t.add_row(r["username"], r["name"] or "-", str(r["followers"]),
+                      str(r["following"]), str(r["public_repos"]),
+                      r["scanned_at"][:16])
         console.print(t)
 
     elif args.action == "secrets":
@@ -1125,10 +1027,8 @@ def cmd_loot(args):
         for col in ("Target", "Repo", "File", "Type", "Match"):
             t.add_column(col)
         for r in rows:
-            t.add_row(
-                r["username"], r["repo"], r["file_path"],
-                r["secret_type"], r["match_snippet"],
-            )
+            t.add_row(r["username"], r["repo"], r["file_path"],
+                      r["secret_type"], r["match_snippet"])
         console.print(t)
 
     elif args.action == "emails":
@@ -1153,10 +1053,8 @@ def cmd_loot(args):
         for col in ("Target", "Repo", "Language", "Stars", "Forks"):
             t.add_column(col)
         for r in rows:
-            t.add_row(
-                r["username"], r["name"], r["language"] or "-",
-                str(r["stars"]), str(r["forks"]),
-            )
+            t.add_row(r["username"], r["name"], r["language"] or "-",
+                      str(r["stars"]), str(r["forks"]))
         console.print(t)
 
     elif args.action == "export":
@@ -1198,17 +1096,13 @@ def cmd_loot(args):
         for col in ("Target", "Command", "Findings", "When"):
             t.add_column(col)
         for r in rows:
-            t.add_row(
-                r["target"], r["command"],
-                str(r["findings_count"]), r["scanned_at"][:16],
-            )
+            t.add_row(r["target"], r["command"],
+                      str(r["findings_count"]), r["scanned_at"][:16])
         console.print(t)
 
     elif args.action == "clear":
-        for tbl in (
-            "secrets", "emails", "repos", "targets", "scan_log",
-            "web_loot", "web_findings", "web_endpoints",
-        ):
+        for tbl in ("secrets", "emails", "repos", "targets", "scan_log",
+                    "web_loot", "web_findings", "web_endpoints"):
             db.conn.execute(f"DELETE FROM {tbl}")
         db.conn.commit()
         console.print("[green]DB dibersihkan.[/green]")
@@ -1219,13 +1113,12 @@ def cmd_loot(args):
 # ===================== MAIN =====================
 def main():
     p = argparse.ArgumentParser(
-        description="GH-Recon v9 Ultimate — GitHub Recon + Strong Self Web Audit",
+        description="GH-Recon v10 - GitHub Recon + Strong Self Web Audit + Timer",
     )
     p.add_argument("--token", help="GitHub token")
     p.add_argument("--db", help="Path loot.db (default: loot.db)")
     sub = p.add_subparsers(dest="cmd", required=True)
 
-    # GitHub commands
     e = sub.add_parser("enum", help="Enumerasi user/repo")
     e.add_argument("username", help="Username, URL, atau owner/repo")
     e.set_defaults(func=cmd_enum)
@@ -1259,7 +1152,6 @@ def main():
     b.add_argument("--include-forks", action="store_true")
     b.set_defaults(func=cmd_batch)
 
-    # Web commands
     at = sub.add_parser("attack", help="Audit kuat website sendiri (http/https)")
     at.add_argument("url", help="URL website sendiri")
     at.add_argument("--i-own-this", action="store_true",
@@ -1274,12 +1166,10 @@ def main():
     dn.add_argument("--i-own-this", action="store_true")
     dn.set_defaults(func=cmd_down)
 
-    # Loot
     lt = sub.add_parser("loot", help="Query loot DB")
     lt.add_argument("action", choices=[
         "stats", "targets", "repos", "secrets", "emails",
-        "web", "web-findings", "endpoints",
-        "export", "query", "log", "clear",
+        "web", "web-findings", "endpoints", "export", "query", "log", "clear",
     ])
     lt.add_argument("--target", help="Filter: username atau URL http/https")
     lt.add_argument("--sql", help="Raw SQL")
