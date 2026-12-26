@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+"""Loot DB - SQLite storage for GH-Recon."""
 import sqlite3
 from pathlib import Path
 
@@ -41,6 +42,7 @@ CREATE TABLE IF NOT EXISTS scan_log (
 );
 """
 
+
 class LootDB:
     def __init__(self, path=None):
         self.path = path or DB_PATH
@@ -73,6 +75,12 @@ class LootDB:
         cur.execute("SELECT id FROM targets WHERE username=?", (u["login"],))
         return cur.fetchone()["id"]
 
+    def get_target_id(self, username):
+        row = self.conn.execute(
+            "SELECT id FROM targets WHERE LOWER(username)=LOWER(?)", (username,)
+        ).fetchone()
+        return row["id"] if row else None
+
     def save_repos(self, target_id, repos):
         cur = self.conn.cursor()
         for r in repos:
@@ -98,10 +106,25 @@ class LootDB:
             try:
                 cur.execute("""
                     INSERT INTO secrets
-                        (target_id, repo, file_path, secret_type, match_snippet, url)
+                        (target_id, repo, file_path, secret_type,
+                         match_snippet, url)
                     VALUES (?,?,?,?,?,?)
                 """, (target_id, f["repo"], f["file"], f["type"],
                       f["match"], f["url"]))
+                added += 1
+            except sqlite3.IntegrityError:
+                pass
+        self.conn.commit()
+        return added
+
+    def save_emails(self, target_id, emails, source="commits"):
+        cur, added = self.conn.cursor(), 0
+        for e in emails:
+            try:
+                cur.execute(
+                    "INSERT INTO emails (target_id, email, source) VALUES (?,?,?)",
+                    (target_id, e, source),
+                )
                 added += 1
             except sqlite3.IntegrityError:
                 pass
@@ -124,6 +147,7 @@ class LootDB:
             "targets": c.execute("SELECT COUNT(*) FROM targets").fetchone()[0],
             "repos": c.execute("SELECT COUNT(*) FROM repos").fetchone()[0],
             "secrets": c.execute("SELECT COUNT(*) FROM secrets").fetchone()[0],
+            "emails": c.execute("SELECT COUNT(*) FROM emails").fetchone()[0],
             "scans": c.execute("SELECT COUNT(*) FROM scan_log").fetchone()[0],
         }
 
