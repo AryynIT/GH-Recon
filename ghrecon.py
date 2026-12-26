@@ -1,84 +1,30 @@
-#!/usr/bin/env python3
-"""
-GH-Recon — GitHub Reconnaissance Tool
-Untuk bug bounty & security research (authorized only).
-"""
-
-import argparse
-import re
-import sys
-import time
-import requests
-from rich.console import Console
-from rich.table import Table
-from rich.panel import Panel
-from rich import box
-
-API = "https://api.github.com"
-console = Console()
-
-# Regex patterns untuk secret detection
-SECRET_PATTERNS = {
-    "AWS Access Key": r"AKIA[0-9A-Z]{16}",
-    "AWS Secret": r"aws(.{0,20})?['\"][0-9a-zA-Z/+]{40}['\"]",
-    "GitHub Token": r"gh[pousr]_[A-Za-z0-9_]{36,}",
-    "Slack Token": r"xox[baprs]-[0-9a-zA-Z-]{10,}",
-    "Google API": r"AIza[0-9A-Za-z\-_]{35}",
-    "Private Key": r"-----BEGIN (RSA|EC|DSA|OPENSSH) PRIVATE KEY-----",
-    "JWT": r"eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}",
-    "Stripe Key": r"sk_live_[0-9a-zA-Z]{24,}",
-    "Generic API Key": r"(?i)(api[_-]?key|apikey)['\"]?\s*[:=]\s*['\"][A-Za-z0-9]{20,}['\"]",
-    "Password": r"(?i)(password|passwd|pwd)['\"]?\s*[:=]\s*['\"][^'\"]{8,}['\"]",
-    "DB URL": r"(?i)(mysql|postgres|mongodb)://[^\s'\"<>]+",
-}
+# --- TAMBAHAN IMPORT ---
+from db import LootDB
+import json
+from datetime import datetime
 
 
-def headers(token=None):
-    h = {"Accept": "application/vnd.github+json"}
-    if token:
-        h["Authorization"] = f"Bearer {token}"
-    return h
+# --- INIT DB helper (taruh setelah console = Console()) ---
+def init_db(args):
+    db = LootDB(getattr(args, "db", None))
+    return db
 
 
-def fetch(url, token=None):
-    try:
-        r = requests.get(url, headers=headers(token), timeout=20)
-        if r.status_code == 403:
-            console.print("[yellow]⚠️ Rate limit. Pakai --token atau tunggu.[/yellow]")
-            return None
-        if r.status_code == 404:
-            return None
-        r.raise_for_status()
-        return r.json()
-    except requests.RequestException as e:
-        console.print(f"[red]Error: {e}[/red]")
-        return None
-
-
-def get_user_repos(user, token, limit=100):
-    repos, page = [], 1
-    while len(repos) < limit:
-        batch = fetch(f"{API}/users/{user}/repos?per_page=100&page={page}", token)
-        if not batch:
-            break
-        repos.extend(batch)
-        if len(batch) < 100:
-            break
-        page += 1
-    return repos[:limit]
-
-
-# ===================== COMMANDS =====================
-
+# --- UPDATE cmd_enum: simpan ke DB ---
 def cmd_enum(args):
-    """Enumerasi profil & repos user."""
     user = args.username
+    db = init_db(args)
     console.rule(f"[bold cyan]🔎 Enumerating @{user}[/bold cyan]")
 
     u = fetch(f"{API}/users/{user}", args.token)
     if not u:
         console.print("[red]User tidak ditemukan[/red]")
         return
+
+    tid = db.upsert_target(u)
+    repos = get_user_repos(user, args.token)
+    db.save_repos(tid, repos)
+    db.log_scan(user, "enum", len(repos))
 
     console.print(Panel.fit(
         f"[bold]{u['name'] or u['login']}[/bold] (@{u['login']})\n"
@@ -92,47 +38,49 @@ def cmd_enum(args):
         title="👤 Profile",
     ))
 
-    repos = get_user_repos(user, args.token)
-    t = Table(title="📦 Repos", box=box.ROUNDED)
+    t = Table(title=f"📦 Repos ({len(repos)})", box=box.ROUNDED)
     t.add_column("Nama", style="cyan")
     t.add_column("Language", style="magenta")
     t.add_column("⭐", style="yellow")
     t.add_column("Fork?", style="green")
     t.add_column("Updated", style="dim")
-
     for r in repos[:30]:
         t.add_row(
-            r["name"],
-            r.get("language") or "-",
+            r["name"], r.get("language") or "-",
             str(r["stargazers_count"]),
             "yes" if r["fork"] else "no",
             r["updated_at"][:10],
         )
     console.print(t)
+    console.print(f"[green]💾 Saved ke loot.db (target_id={tid}, {len(repos)} repos)[/green]")
 
 
+# --- UPDATE cmd_secret_scan: simpan findings ---
 def cmd_secret_scan(args):
-    """Scan repo user untuk secret yang ter-expose."""
     user = args.username
+    db = init_db(args)
     console.rule(f"[bold red]🔐 Secret Scan: @{user}[/bold red]")
+
+    u = fetch(f"{API}/users/{user}", args.token)
+    tid = db.upsert_target(u) if u else db.get_target_id(user)
+    if not tid:
+        console.print("[red]Scan enum dulu atau user tidak ada.[/red]")
+        return
 
     repos = get_user_repos(user, args.token, limit=50)
     if not repos:
         return
 
+    db.save_repos(tid, repos)
     console.print(f"[dim]Scanning {len(repos)} repos...[/dim]")
     findings = []
 
     for repo in repos:
-        # Skip forks (kecuali diminta)
         if repo["fork"] and not args.include_forks:
             continue
-
-        # Ambil default branch
         owner, name = repo["owner"]["login"], repo["name"]
         console.print(f"  [dim]→ {name}[/dim]", end="\r")
 
-        # Ambil daftar file via git trees
         tree = fetch(
             f"{API}/repos/{owner}/{name}/git/trees/{repo['default_branch']}?recursive=1",
             args.token,
@@ -140,7 +88,6 @@ def cmd_secret_scan(args):
         if not tree or "tree" not in tree:
             continue
 
-        # Filter file yang bisa di-scan
         suspicious = [
             f for f in tree["tree"]
             if f["type"] == "blob"
@@ -153,14 +100,6 @@ def cmd_secret_scan(args):
         ]
 
         for f in suspicious[:100]:
-            raw = fetch(
-                f"https://raw.githubusercontent.com/{owner}/{name}/"
-                f"{repo['default_branch']}/{f['path']}",
-                args.token,
-            )
-            if isinstance(raw, dict):  # raw file content bukan JSON
-                continue
-            # fetch raw returns text; pakai requests langsung
             try:
                 rr = requests.get(
                     f"https://raw.githubusercontent.com/{owner}/{name}/"
@@ -173,20 +112,23 @@ def cmd_secret_scan(args):
 
             for label, pattern in SECRET_PATTERNS.items():
                 for m in re.finditer(pattern, content):
-                    snippet = m.group(0)[:80]
                     findings.append({
                         "repo": name,
                         "file": f["path"],
                         "type": label,
-                        "match": snippet,
+                        "match": m.group(0)[:80],
                         "url": f"https://github.com/{owner}/{name}/blob/"
                                f"{repo['default_branch']}/{f['path']}",
                     })
-                    break  # 1 match per pattern per file
+                    break
 
     if not findings:
         console.print("[green]✅ Tidak ada secret terdeteksi.[/green]")
+        db.log_scan(user, "secrets", 0)
         return
+
+    added = db.save_secrets(tid, findings)
+    db.log_scan(user, "secrets", added)
 
     t = Table(title=f"🚨 {len(findings)} Potensi Secret", box=box.ROUNDED)
     t.add_column("Repo", style="cyan")
@@ -196,18 +138,20 @@ def cmd_secret_scan(args):
     for f in findings[:50]:
         t.add_row(f["repo"], f["file"], f["type"], f["match"])
     console.print(t)
-
-    # Simpan ke file
-    with open(f"secrets_{user}.txt", "w") as fp:
-        for f in findings:
-            fp.write(f"{f['type']} | {f['repo']}/{f['file']}\n{f['url']}\n\n")
-    console.print(f"[green]💾 Disimpan ke secrets_{user}.txt[/green]")
+    console.print(f"[green]💾 {added} baru disimpan ke loot.db[/green]")
 
 
+# --- UPDATE cmd_emails: simpan email ---
 def cmd_emails(args):
-    """Extract email dari commits user."""
     user = args.username
+    db = init_db(args)
     console.rule(f"[bold cyan]📧 Email & Identity Leak: @{user}[/bold cyan]")
+
+    u = fetch(f"{API}/users/{user}", args.token)
+    tid = db.upsert_target(u) if u else db.get_target_id(user)
+    if not tid:
+        console.print("[red]User tidak ditemukan.[/red]")
+        return
 
     repos = get_user_repos(user, args.token, limit=30)
     emails, names = set(), set()
@@ -235,101 +179,160 @@ def cmd_emails(args):
             title="👤 Identity",
         ))
     if emails:
+        added = db.save_emails(tid, list(emails))
+        db.log_scan(user, "emails", added)
         console.print(Panel.fit(
             "[bold]Email yang ter-expose:[/bold]\n" +
             "\n".join(f"  • {e}" for e in sorted(emails)),
             title="📧 Emails",
         ))
-        with open(f"emails_{user}.txt", "w") as fp:
-            fp.write("\n".join(sorted(emails)))
-        console.print(f"[green]💾 Disimpan ke emails_{user}.txt[/green]")
+        console.print(f"[green]💾 {added} email baru disimpan ke loot.db[/green]")
     else:
         console.print("[yellow]Tidak ada email ter-expose.[/yellow]")
 
 
-def cmd_search_leaks(args):
-    """Cari repo publik yang bocorin token/secret."""
-    q = args.query
-    console.rule(f"[bold red]🔍 Search Leaks: '{q}'[/bold red]")
+# --- COMMAND BARU: loot ---
+def cmd_loot(args):
+    """Query loot database."""
+    db = init_db(args)
 
-    data = fetch(
-        f"{API}/search/code?q={requests.utils.quote(q)}+in:file&per_page={args.limit}",
-        args.token,
-    )
-    if not data:
-        return
+    if args.action == "stats":
+        s = db.stats()
+        console.print(Panel.fit(
+            "\n".join(f"[bold]{k:12}[/bold] {v}" for k, v in s.items()),
+            title="📊 Loot DB Stats",
+        ))
 
-    t = Table(box=box.ROUNDED)
-    t.add_column("Repo", style="cyan")
-    t.add_column("File", style="yellow")
-    t.add_column("Link", style="blue")
-    for item in data.get("items", []):
-        t.add_row(
-            item["repository"]["full_name"],
-            item["name"],
-            item["html_url"][:60],
-        )
-    console.print(t)
-    console.print(f"[dim]Total: {data.get('total_count', 0)} hasil[/dim]")
+    elif args.action == "targets":
+        rows = db.query("""
+            SELECT username, name, followers, public_repos, scanned_at
+            FROM targets ORDER BY scanned_at DESC
+        """)
+        t = Table(title="🎯 Targets", box=box.ROUNDED)
+        for col in ("Username", "Name", "Followers", "Repos", "Scanned"):
+            t.add_column(col)
+        for r in rows:
+            t.add_row(r["username"], r["name"] or "-",
+                      str(r["followers"]), str(r["public_repos"]),
+                      r["scanned_at"][:16])
+        console.print(t)
+
+    elif args.action == "secrets":
+        sql = """
+            SELECT s.repo, s.file_path, s.secret_type, s.match_snippet,
+                   s.found_at, t.username
+            FROM secrets s JOIN targets t ON t.id = s.target_id
+        """
+        params = ()
+        if args.target:
+            sql += " WHERE t.username = ?"
+            params = (args.target,)
+        sql += " ORDER BY s.found_at DESC"
+        rows = db.query(sql, params)
+
+        t = Table(title=f"🔐 Secrets ({len(rows)})", box=box.ROUNDED)
+        for col in ("Target", "Repo", "File", "Type", "Match"):
+            t.add_column(col, style="cyan" if col == "Repo" else None)
+        for r in rows:
+            t.add_row(r["username"], r["repo"], r["file_path"],
+                      r["secret_type"], r["match_snippet"])
+        console.print(t)
+
+    elif args.action == "emails":
+        sql = """
+            SELECT t.username, e.email, e.source, e.found_at
+            FROM emails e JOIN targets t ON t.id = e.target_id
+        """
+        params = ()
+        if args.target:
+            sql += " WHERE t.username = ?"
+            params = (args.target,)
+        rows = db.query(sql, params)
+        t = Table(title=f"📧 Emails ({len(rows)})", box=box.ROUNDED)
+        for col in ("Target", "Email", "Source", "Found"):
+            t.add_column(col)
+        for r in rows:
+            t.add_row(r["username"], r["email"], r["source"],
+                      r["found_at"][:16])
+        console.print(t)
+
+    elif args.action == "repos":
+        sql = """
+            SELECT t.username, r.name, r.language, r.stars, r.forks, r.is_fork
+            FROM repos r JOIN targets t ON t.id = r.target_id
+        """
+        params = ()
+        if args.target:
+            sql += " WHERE t.username = ?"
+            params = (args.target,)
+        sql += " ORDER BY r.stars DESC"
+        rows = db.query(sql, params)
+        t = Table(title=f"📦 Repos ({len(rows)})", box=box.ROUNDED)
+        for col in ("Target", "Repo", "Language", "⭐", "🍴", "Fork"):
+            t.add_column(col)
+        for r in rows:
+            t.add_row(r["username"], r["name"], r["language"] or "-",
+                      str(r["stars"]), str(r["forks"]),
+                      "yes" if r["is_fork"] else "no")
+        console.print(t)
+
+    elif args.action == "export":
+        data = {
+            "exported_at": datetime.now().isoformat(),
+            "targets": db.query("SELECT * FROM targets"),
+            "repos": db.query("SELECT * FROM repos"),
+            "secrets": db.query("SELECT * FROM secrets"),
+            "emails": db.query("SELECT * FROM emails"),
+        }
+        out = args.output or "loot_export.json"
+        with open(out, "w") as fp:
+            json.dump(data, fp, indent=2, default=str)
+        console.print(f"[green]💾 Exported ke {out}[/green]")
+
+    elif args.action == "query":
+        rows = db.query(args.sql)
+        if not rows:
+            console.print("[yellow]0 rows[/yellow]")
+            return
+        t = Table(box=box.ROUNDED)
+        for col in rows[0].keys():
+            t.add_column(col)
+        for r in rows:
+            t.add_row(*[str(v) for v in r.values()])
+        console.print(t)
+
+    elif args.action == "log":
+        rows = db.query("""
+            SELECT target, command, findings_count, scanned_at
+            FROM scan_log ORDER BY scanned_at DESC LIMIT 50
+        """)
+        t = Table(title="📜 Scan Log", box=box.ROUNDED)
+        for col in ("Target", "Command", "Findings", "When"):
+            t.add_column(col)
+        for r in rows:
+            t.add_row(r["target"], r["command"],
+                      str(r["findings_count"]), r["scanned_at"][:16])
+        console.print(t)
+
+    elif args.action == "clear":
+        db.conn.execute("DELETE FROM secrets")
+        db.conn.execute("DELETE FROM emails")
+        db.conn.execute("DELETE FROM repos")
+        db.conn.execute("DELETE FROM targets")
+        db.conn.execute("DELETE FROM scan_log")
+        db.conn.commit()
+        console.print("[green]✅ Loot DB dibersihkan.[/green]")
+
+    db.close()
 
 
-def cmd_org(args):
-    """Enumerasi member & repo org."""
-    org = args.org
-    console.rule(f"[bold cyan]🏢 Enumerating Org: {org}[/bold cyan]")
-
-    members = fetch(f"{API}/orgs/{org}/public_members?per_page=100", args.token) or []
-    if members:
-        console.print(f"[bold]Public members ({len(members)}):[/bold]")
-        for m in members[:50]:
-            console.print(f"  • [cyan]{m['login']}[/cyan]")
-
-    repos = fetch(f"{API}/orgs/{org}/repos?per_page=100&sort=updated", args.token) or []
-    t = Table(title=f"Repos ({len(repos)})", box=box.ROUNDED)
-    t.add_column("Nama", style="cyan")
-    t.add_column("Language", style="magenta")
-    t.add_column("⭐", style="yellow")
-    t.add_column("Visibility", style="green")
-    for r in repos[:30]:
-        t.add_row(
-            r["name"],
-            r.get("language") or "-",
-            str(r["stargazers_count"]),
-            "public",
-        )
-    console.print(t)
-
-
-def cmd_dork(args):
-    """Generate Google dork URLs untuk repo target."""
-    user = args.username
-    console.rule(f"[bold yellow]🎯 Google Dorks for @{user}[/bold yellow]")
-
-    dorks = [
-        f"site:github.com/{user} password",
-        f"site:github.com/{user} api_key",
-        f"site:github.com/{user} token",
-        f"site:github.com/{user} .env",
-        f"site:github.com/{user} secret",
-        f"site:github.com/{user} private",
-        f"site:github.com/{user} config",
-        f"site:github.com/{user} credentials",
-        f"site:github.com/{user} aws",
-        f"site:github.com/{user} database",
-    ]
-
-    for d in dorks:
-        url = f"https://www.google.com/search?q={requests.utils.quote(d)}"
-        console.print(f"[cyan]{d}[/cyan]\n  [dim]{url}[/dim]\n")
-
-
-# ===================== MAIN =====================
-
+# --- Update main(): tambah subcommand loot & global --db ---
 def main():
     p = argparse.ArgumentParser(
-        description="🕵️ GH-Recon — GitHub Recon Tool (authorized use only)",
+        description="🕵️ GH-Recon v2 — GitHub Recon Tool (authorized use only)",
     )
-    p.add_argument("--token", help="GitHub token (disarankan, hindari rate limit)")
+    p.add_argument("--token", help="GitHub token")
+    p.add_argument("--db", help="Path ke loot.db (default: loot.db)")
     sub = p.add_subparsers(dest="cmd", required=True)
 
     e = sub.add_parser("enum", help="Enumerasi user & repos")
@@ -357,6 +360,17 @@ def main():
     d = sub.add_parser("dork", help="Generate Google dorks")
     d.add_argument("username")
     d.set_defaults(func=cmd_dork)
+
+    # NEW: loot subcommand
+    lt = sub.add_parser("loot", help="Query loot database")
+    lt.add_argument("action", choices=[
+        "stats", "targets", "repos", "secrets", "emails",
+        "export", "query", "log", "clear"
+    ])
+    lt.add_argument("--target", help="Filter by username")
+    lt.add_argument("--sql", help="Raw SQL (untuk action=query)")
+    lt.add_argument("--output", help="Output file (untuk action=export)")
+    lt.set_defaults(func=cmd_loot)
 
     args = p.parse_args()
     args.func(args)
