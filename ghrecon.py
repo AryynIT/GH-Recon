@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """
-GH-Recon v11 Ultimate
-GitHub Recon + Self Web Audit + SQLi Audit + Stress Test + Loot DB
+GH-Recon v12 — Full GitHub Recon + Self Web Audit + SQLi Audit + Stress Test + Loot DB
 Authorized use only: localhost / private IP / domain milik sendiri.
 """
 
@@ -18,7 +17,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from html.parser import HTMLParser
 from pathlib import Path
-from urllib.parse import parse_qs, urljoin, urlparse, urlunparse
+from urllib.parse import urljoin, urlparse
 
 import requests
 import urllib3
@@ -35,9 +34,10 @@ except ImportError:
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 console = Console()
 API = "https://api.github.com"
-WEB_UA = "GHRecon-SelfAudit/11.0"
+WEB_UA = "GHRecon-SelfAudit/12.0"
 DEFAULT_TIMEOUT = 12
 
+# ===================== SECRET PATTERNS =====================
 SECRET_PATTERNS = {
     "AWS Access Key": r"AKIA[0-9A-Z]{16}",
     "AWS Secret": r"aws(.{0,20})?['\"][0-9a-zA-Z/+]{40}['\"]",
@@ -229,8 +229,7 @@ class Finding:
 
 # ===================== WEB CHECKS =====================
 def check_headers(base: str):
-    findings = []
-    resp = None
+    findings, resp = [], None
     try:
         resp = web_req(base)
     except Exception as e:
@@ -416,7 +415,7 @@ def check_redirect(base: str):
     return findings
 
 
-# ===================== TIMER HELPER =====================
+# ===================== TIMER =====================
 def _run_step(label: str, fn, *a, **kw):
     t0 = time.time()
     console.rule(f"[bold cyan]{label}[/bold cyan]")
@@ -426,7 +425,7 @@ def _run_step(label: str, fn, *a, **kw):
     return result
 
 
-# ===================== COMMAND: ATTACK =====================
+# ===================== ATTACK =====================
 def cmd_attack(args):
     url = args.url
     web_guard(url, allow_remote=args.i_own_this)
@@ -440,10 +439,8 @@ def cmd_attack(args):
     console.print(f"[dim]Mulai: {datetime.now().strftime('%H:%M:%S')}[/dim]")
 
     db = init_db(args)
-    all_findings = []
-    endpoints = []
-    html = ""
-    title = ""
+    all_findings, endpoints = [], []
+    html, title = "", ""
     forms_count = inputs_count = links_count = scripts_count = 0
     status_code = 0
     server = powered_by = "-"
@@ -480,10 +477,8 @@ def cmd_attack(args):
     def step_forms():
         nonlocal forms_count, inputs_count, links_count, scripts_count, title
         ff, parser = check_forms(url, html)
-        forms_count = parser.forms
-        inputs_count = parser.inputs
-        links_count = len(parser.links)
-        scripts_count = len(parser.scripts)
+        forms_count, inputs_count = parser.forms, parser.inputs
+        links_count, scripts_count = len(parser.links), len(parser.scripts)
         title = parser.title
         return ff
 
@@ -542,7 +537,7 @@ def cmd_attack(args):
         db.close()
 
 
-# ===================== COMMAND: SQLI / DB AUDIT =====================
+# ===================== SQLI =====================
 def _sqli_payloads():
     return [
         "'", "\"", "' OR '1'='1", "' OR 1=1--",
@@ -605,7 +600,6 @@ def cmd_sqli(args):
     url = args.url
     web_guard(url, allow_remote=args.i_own_this)
     db = init_db(args)
-
     console.rule(f"[bold red]DB AUDIT / SQLI: {url}[/bold red]")
     t0 = time.time()
 
@@ -642,7 +636,7 @@ def cmd_sqli(args):
         db.close()
 
 
-# ===================== COMMAND: DOWN =====================
+# ===================== DOWN =====================
 def cmd_down(args):
     url = args.url
     web_guard(url, allow_remote=args.i_own_this)
@@ -658,13 +652,13 @@ def cmd_down(args):
     duration = args.duration
     method = args.method.upper()
     use_ssl = parsed.scheme == "https"
+    mode = args.mode
 
-    console.rule(f"[bold red]STRESS TEST (RAW): {url}[/bold red]")
+    console.rule(f"[bold red]STRESS TEST ({mode.upper()}): {url}[/bold red]")
     console.print(
         f"Host: {host}:{port} | Path: {path}\n"
-        f"Threads: {threads} | Duration: {duration}s | Method: {method}\n"
-        f"SSL: {use_ssl} | Mulai: {datetime.now().strftime('%H:%M:%S')}\n"
-        "[dim]Mulai dalam 3 detik... (Ctrl+C stop)[/dim]"
+        f"Threads: {threads} | Duration: {duration}s | Method: {method} | SSL: {use_ssl}\n"
+        f"Mode: {mode} | Mulai: {datetime.now().strftime('%H:%M:%S')}"
     )
     time.sleep(3)
 
@@ -672,36 +666,35 @@ def cmd_down(args):
     stats = {"ok": 0, "err": 0, "timeout": 0}
     lock = threading.Lock()
 
-    def build_request():
-        if method == "GET":
-            return (
-                f"GET {path} HTTP/1.1\r\n"
-                f"Host: {host}\r\n"
-                f"User-Agent: GHRecon-Stress/1.0\r\n"
-                f"Connection: keep-alive\r\n"
-                f"Accept: */*\r\n\r\n"
-            ).encode()
-        elif method == "HEAD":
-            return (
-                f"HEAD {path} HTTP/1.1\r\n"
-                f"Host: {host}\r\n"
-                f"User-Agent: GHRecon-Stress/1.0\r\n"
-                f"Connection: keep-alive\r\n\r\n"
-            ).encode()
-        else:
-            body = "A" * 1024
-            return (
-                f"POST {path} HTTP/1.1\r\n"
-                f"Host: {host}\r\n"
-                f"User-Agent: GHRecon-Stress/1.0\r\n"
-                f"Content-Type: application/x-www-form-urlencoded\r\n"
-                f"Content-Length: {len(body)}\r\n"
-                f"Connection: keep-alive\r\n\r\n{body}"
-            ).encode()
-
-    raw_req = build_request()
+    def worker_requests():
+        sess = requests.Session()
+        while not stop_event.is_set():
+            try:
+                if method == "GET":
+                    sess.get(url, timeout=5, verify=False)
+                elif method == "POST":
+                    sess.post(url, data={"x": "A" * 1024}, timeout=5, verify=False)
+                elif method == "HEAD":
+                    sess.head(url, timeout=5, verify=False)
+                else:
+                    sess.get(url, timeout=5, verify=False)
+                with lock:
+                    stats["ok"] += 1
+            except requests.Timeout:
+                with lock:
+                    stats["timeout"] += 1
+            except Exception:
+                with lock:
+                    stats["err"] += 1
 
     def worker_raw():
+        raw_req = (
+            f"{method} {path} HTTP/1.1\r\n"
+            f"Host: {host}\r\n"
+            f"User-Agent: GHRecon-Stress/1.0\r\n"
+            f"Connection: close\r\n"
+            f"Accept: */*\r\n\r\n"
+        ).encode()
         while not stop_event.is_set():
             try:
                 s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -712,21 +705,17 @@ def cmd_down(args):
                     ctx.check_hostname = False
                     ctx.verify_mode = ssl.CERT_NONE
                     s = ctx.wrap_socket(s, server_hostname=host)
-                for _ in range(5):
-                    if stop_event.is_set():
-                        break
-                    s.sendall(raw_req)
-                    try:
-                        s.recv(1024)
-                        with lock:
-                            stats["ok"] += 1
-                    except socket.timeout:
-                        with lock:
-                            stats["timeout"] += 1
-                    except Exception:
-                        with lock:
-                            stats["err"] += 1
-                        break
+                s.sendall(raw_req)
+                try:
+                    s.recv(1024)
+                    with lock:
+                        stats["ok"] += 1
+                except socket.timeout:
+                    with lock:
+                        stats["timeout"] += 1
+                except Exception:
+                    with lock:
+                        stats["err"] += 1
                 s.close()
             except socket.timeout:
                 with lock:
@@ -735,11 +724,10 @@ def cmd_down(args):
                 with lock:
                     stats["err"] += 1
 
-    workers = []
-    for _ in range(threads):
-        t = threading.Thread(target=worker_raw, daemon=True)
+    worker = worker_requests if mode == "requests" else worker_raw
+    workers = [threading.Thread(target=worker, daemon=True) for _ in range(threads)]
+    for t in workers:
         t.start()
-        workers.append(t)
 
     start = time.time()
     try:
@@ -1062,7 +1050,7 @@ def cmd_batch(args):
         db.close()
 
 
-# ===================== LOOT COMMAND =====================
+# ===================== LOOT =====================
 def cmd_loot(args):
     db = init_db(args)
     if not db:
@@ -1260,73 +1248,74 @@ def cmd_loot(args):
 # ===================== MAIN =====================
 def main():
     p = argparse.ArgumentParser(
-        description="GH-Recon v11 Ultimate - GitHub Recon + Self Web Audit + SQLi + Stress",
+        description="GH-Recon v12 Ultimate",
     )
     p.add_argument("--token", help="GitHub token")
     p.add_argument("--db", help="Path loot.db (default: loot.db)")
     sub = p.add_subparsers(dest="cmd", required=True)
 
-    e = sub.add_parser("enum", help="Enumerasi user/repo")
-    e.add_argument("username", help="Username, URL, atau owner/repo")
+    e = sub.add_parser("enum")
+    e.add_argument("username")
     e.set_defaults(func=cmd_enum)
 
-    s = sub.add_parser("secrets", help="Scan secret di repo")
+    s = sub.add_parser("secrets")
     s.add_argument("username")
     s.add_argument("--include-forks", action="store_true")
     s.set_defaults(func=cmd_secret_scan)
 
-    em = sub.add_parser("emails", help="Email leak dari commits")
+    em = sub.add_parser("emails")
     em.add_argument("username")
     em.set_defaults(func=cmd_emails)
 
-    sl = sub.add_parser("search", help="Search code di GitHub")
+    sl = sub.add_parser("search")
     sl.add_argument("query")
     sl.add_argument("--limit", type=int, default=20)
     sl.set_defaults(func=cmd_search)
 
-    o = sub.add_parser("org", help="Enumerasi org")
+    o = sub.add_parser("org")
     o.add_argument("org")
     o.set_defaults(func=cmd_org)
 
-    d = sub.add_parser("dork", help="Generate Google dorks")
+    d = sub.add_parser("dork")
     d.add_argument("username")
     d.set_defaults(func=cmd_dork)
 
-    b = sub.add_parser("batch", help="Batch mode dari file")
-    b.add_argument("file", help="File .txt (1 target per baris)")
+    b = sub.add_parser("batch")
+    b.add_argument("file")
     b.add_argument("command_type", choices=["enum", "secrets"])
     b.add_argument("--limit", type=int, default=30)
     b.add_argument("--include-forks", action="store_true")
     b.set_defaults(func=cmd_batch)
 
-    at = sub.add_parser("attack", help="Audit kuat website sendiri (http/https)")
-    at.add_argument("url", help="URL website sendiri")
+    at = sub.add_parser("attack")
+    at.add_argument("url")
     at.add_argument("--i-own-this", action="store_true")
     at.set_defaults(func=cmd_attack)
 
-    sq = sub.add_parser("sqli", help="DB audit / SQLi (website sendiri)")
-    sq.add_argument("url", help="URL dengan parameter, contoh http://localhost:8000/item?id=1")
-    sq.add_argument("--param", help="Nama parameter (comma-separated)")
+    sq = sub.add_parser("sqli")
+    sq.add_argument("url")
+    sq.add_argument("--param")
     sq.add_argument("--i-own-this", action="store_true")
     sq.set_defaults(func=cmd_sqli)
 
-    dn = sub.add_parser("down", help="Stress test website sendiri (raw socket)")
-    dn.add_argument("url", help="URL website sendiri")
+    dn = sub.add_parser("down")
+    dn.add_argument("url")
     dn.add_argument("--threads", type=int, default=400)
     dn.add_argument("--duration", type=int, default=30)
     dn.add_argument("--method", choices=["GET", "POST", "HEAD"], default="GET")
+    dn.add_argument("--mode", choices=["raw", "requests"], default="requests")
     dn.add_argument("--i-own-this", action="store_true")
     dn.set_defaults(func=cmd_down)
 
-    lt = sub.add_parser("loot", help="Query loot DB")
+    lt = sub.add_parser("loot")
     lt.add_argument("action", choices=[
         "stats", "targets", "repos", "secrets", "emails",
         "web", "web-findings", "endpoints", "dbdump",
         "export", "query", "log", "clear",
     ])
-    lt.add_argument("--target", help="Filter: username atau URL http/https")
-    lt.add_argument("--sql", help="Raw SQL")
-    lt.add_argument("--output", help="Output file")
+    lt.add_argument("--target")
+    lt.add_argument("--sql")
+    lt.add_argument("--output")
     lt.set_defaults(func=cmd_loot)
 
     args = p.parse_args()
