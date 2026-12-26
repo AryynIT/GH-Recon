@@ -1,155 +1,147 @@
-#!/usr/bin/env python3
-"""Loot DB - SQLite storage for GH-Recon."""
-import sqlite3
-from pathlib import Path
+def cmd_loot(args):
+    db = init_db(args)
+    if not db:
+        console.print("[red]db.py tidak ditemukan[/red]")
+        return
 
-DB_PATH = Path("loot.db")
+    raw = getattr(args, "target", None)
+    target_filter = parse_target(raw)[0] if raw else None
 
-SCHEMA = """
-CREATE TABLE IF NOT EXISTS targets (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    username TEXT UNIQUE NOT NULL,
-    name TEXT, email TEXT, company TEXT, location TEXT,
-    blog TEXT, twitter TEXT, followers INTEGER, public_repos INTEGER,
-    created_at TEXT, scanned_at TEXT DEFAULT CURRENT_TIMESTAMP
-);
-CREATE TABLE IF NOT EXISTS repos (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    target_id INTEGER REFERENCES targets(id),
-    name TEXT, full_name TEXT, language TEXT,
-    stars INTEGER, forks INTEGER, is_fork INTEGER,
-    updated_at TEXT, UNIQUE(target_id, name)
-);
-CREATE TABLE IF NOT EXISTS secrets (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    target_id INTEGER REFERENCES targets(id),
-    repo TEXT, file_path TEXT, secret_type TEXT,
-    match_snippet TEXT, url TEXT,
-    found_at TEXT DEFAULT CURRENT_TIMESTAMP,
-    UNIQUE(repo, file_path, secret_type, match_snippet)
-);
-CREATE TABLE IF NOT EXISTS emails (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    target_id INTEGER REFERENCES targets(id),
-    email TEXT, source TEXT,
-    found_at TEXT DEFAULT CURRENT_TIMESTAMP,
-    UNIQUE(target_id, email)
-);
-CREATE TABLE IF NOT EXISTS scan_log (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    target TEXT, command TEXT, findings_count INTEGER,
-    scanned_at TEXT DEFAULT CURRENT_TIMESTAMP
-);
-"""
-
-
-class LootDB:
-    def __init__(self, path=None):
-        self.path = path or DB_PATH
-        self.conn = sqlite3.connect(str(self.path))
-        self.conn.row_factory = sqlite3.Row
-        self.conn.executescript(SCHEMA)
-        self.conn.commit()
-
-    def upsert_target(self, u):
-        cur = self.conn.cursor()
-        cur.execute("""
-            INSERT INTO targets
-                (username, name, email, company, location, blog, twitter,
-                 followers, public_repos, created_at)
-            VALUES (?,?,?,?,?,?,?,?,?,?)
-            ON CONFLICT(username) DO UPDATE SET
-                name=excluded.name, email=excluded.email,
-                company=excluded.company, location=excluded.location,
-                blog=excluded.blog, twitter=excluded.twitter,
-                followers=excluded.followers,
-                public_repos=excluded.public_repos,
-                scanned_at=CURRENT_TIMESTAMP
-        """, (
-            u["login"], u.get("name"), u.get("email"), u.get("company"),
-            u.get("location"), u.get("blog"), u.get("twitter_username"),
-            u.get("followers"), u.get("public_repos"),
-            u.get("created_at", "")[:10] if u.get("created_at") else None,
+    if args.action == "stats":
+        s = db.stats()
+        console.print(Panel.fit(
+            "\n".join(f"[bold]{k:12}[/bold] {v}" for k, v in s.items()),
+            title="Stats",
         ))
-        self.conn.commit()
-        cur.execute("SELECT id FROM targets WHERE username=?", (u["login"],))
-        return cur.fetchone()["id"]
 
-    def get_target_id(self, username):
-        row = self.conn.execute(
-            "SELECT id FROM targets WHERE LOWER(username)=LOWER(?)", (username,)
-        ).fetchone()
-        return row["id"] if row else None
+    elif args.action == "web":
+        sql = ("SELECT target, scheme, host, status_code, server, "
+               "findings_count, scanned_at FROM web_loot")
+        params = ()
+        if target_filter:
+            sql += " WHERE LOWER(target) LIKE ?"
+            params = (f"%{target_filter.lower()}%",)
+        sql += " ORDER BY scanned_at DESC"
+        rows = db.query(sql, params)
+        t = Table(title=f"Web Loot ({len(rows)})", box=box.ROUNDED)
+        for col in ("Target", "Scheme", "Host", "Status", "Server", "Findings", "When"):
+            t.add_column(col)
+        for r in rows:
+            t.add_row(
+                r["target"], r["scheme"] or "-", r["host"] or "-",
+                str(r["status_code"]), r["server"] or "-",
+                str(r["findings_count"]), r["scanned_at"][:16],
+            )
+        console.print(t)
 
-    def save_repos(self, target_id, repos):
-        cur = self.conn.cursor()
-        for r in repos:
-            cur.execute("""
-                INSERT INTO repos
-                    (target_id, name, full_name, language, stars, forks,
-                     is_fork, updated_at)
-                VALUES (?,?,?,?,?,?,?,?)
-                ON CONFLICT(target_id, name) DO UPDATE SET
-                    language=excluded.language, stars=excluded.stars,
-                    forks=excluded.forks, updated_at=excluded.updated_at
-            """, (
-                target_id, r["name"], r["full_name"], r.get("language"),
-                r.get("stargazers_count"), r.get("forks_count"),
-                int(r.get("fork", False)),
-                r.get("updated_at", "")[:10] if r.get("updated_at") else None,
-            ))
-        self.conn.commit()
-
-    def save_secrets(self, target_id, findings):
-        cur, added = self.conn.cursor(), 0
-        for f in findings:
-            try:
-                cur.execute("""
-                    INSERT INTO secrets
-                        (target_id, repo, file_path, secret_type,
-                         match_snippet, url)
-                    VALUES (?,?,?,?,?,?)
-                """, (target_id, f["repo"], f["file"], f["type"],
-                      f["match"], f["url"]))
-                added += 1
-            except sqlite3.IntegrityError:
-                pass
-        self.conn.commit()
-        return added
-
-    def save_emails(self, target_id, emails, source="commits"):
-        cur, added = self.conn.cursor(), 0
-        for e in emails:
-            try:
-                cur.execute(
-                    "INSERT INTO emails (target_id, email, source) VALUES (?,?,?)",
-                    (target_id, e, source),
-                )
-                added += 1
-            except sqlite3.IntegrityError:
-                pass
-        self.conn.commit()
-        return added
-
-    def log_scan(self, target, command, count):
-        self.conn.execute(
-            "INSERT INTO scan_log (target, command, findings_count) VALUES (?,?,?)",
-            (target, command, count),
+    elif args.action == "targets":
+        rows = db.query(
+            "SELECT username, name, followers, public_repos, scanned_at "
+            "FROM targets ORDER BY scanned_at DESC"
         )
-        self.conn.commit()
+        t = Table(title="Targets", box=box.ROUNDED)
+        for col in ("Username", "Name", "Followers", "Repos", "Scanned"):
+            t.add_column(col)
+        for r in rows:
+            t.add_row(r["username"], r["name"] or "-",
+                      str(r["followers"]), str(r["public_repos"]),
+                      r["scanned_at"][:16])
+        console.print(t)
 
-    def query(self, sql, params=()):
-        return [dict(r) for r in self.conn.execute(sql, params).fetchall()]
+    elif args.action == "secrets":
+        sql = ("SELECT s.repo, s.file_path, s.secret_type, s.match_snippet, "
+               "t.username FROM secrets s JOIN targets t ON t.id = s.target_id")
+        params = ()
+        if target_filter:
+            sql += " WHERE LOWER(t.username) = LOWER(?)"
+            params = (target_filter,)
+        sql += " ORDER BY s.found_at DESC"
+        rows = db.query(sql, params)
+        t = Table(title=f"Secrets ({len(rows)})", box=box.ROUNDED)
+        for col in ("Target", "Repo", "File", "Type", "Match"):
+            t.add_column(col)
+        for r in rows:
+            t.add_row(r["username"], r["repo"], r["file_path"],
+                      r["secret_type"], r["match_snippet"])
+        console.print(t)
 
-    def stats(self):
-        c = self.conn
-        return {
-            "targets": c.execute("SELECT COUNT(*) FROM targets").fetchone()[0],
-            "repos": c.execute("SELECT COUNT(*) FROM repos").fetchone()[0],
-            "secrets": c.execute("SELECT COUNT(*) FROM secrets").fetchone()[0],
-            "emails": c.execute("SELECT COUNT(*) FROM emails").fetchone()[0],
-            "scans": c.execute("SELECT COUNT(*) FROM scan_log").fetchone()[0],
+    elif args.action == "emails":
+        sql = ("SELECT t.username, e.email, e.source FROM emails e "
+               "JOIN targets t ON t.id = e.target_id")
+        params = ()
+        if target_filter:
+            sql += " WHERE LOWER(t.username) = LOWER(?)"
+            params = (target_filter,)
+        rows = db.query(sql, params)
+        t = Table(title=f"Emails ({len(rows)})", box=box.ROUNDED)
+        for col in ("Target", "Email", "Source"):
+            t.add_column(col)
+        for r in rows:
+            t.add_row(r["username"], r["email"], r["source"])
+        console.print(t)
+
+    elif args.action == "repos":
+        sql = ("SELECT t.username, r.name, r.language, r.stars, r.forks "
+               "FROM repos r JOIN targets t ON t.id = r.target_id")
+        params = ()
+        if target_filter:
+            sql += " WHERE LOWER(t.username) = LOWER(?)"
+            params = (target_filter,)
+        sql += " ORDER BY r.stars DESC"
+        rows = db.query(sql, params)
+        t = Table(title=f"Repos ({len(rows)})", box=box.ROUNDED)
+        for col in ("Target", "Repo", "Language", "Stars", "Forks"):
+            t.add_column(col)
+        for r in rows:
+            t.add_row(r["username"], r["name"], r["language"] or "-",
+                      str(r["stars"]), str(r["forks"]))
+        console.print(t)
+
+    elif args.action == "export":
+        data = {
+            "exported_at": datetime.now().isoformat(),
+            "targets": db.query("SELECT * FROM targets"),
+            "repos": db.query("SELECT * FROM repos"),
+            "secrets": db.query("SELECT * FROM secrets"),
+            "emails": db.query("SELECT * FROM emails"),
+            "web_loot": db.query("SELECT * FROM web_loot"),
         }
+        out = args.output or "loot_export.json"
+        Path(out).write_text(json.dumps(data, indent=2, default=str))
+        console.print(f"[green]Exported ke {out}[/green]")
 
-    def close(self):
-        self.conn.close()
+    elif args.action == "query":
+        if not args.sql:
+            console.print("[red]--sql wajib[/red]")
+            return
+        rows = db.query(args.sql)
+        if not rows:
+            console.print("[yellow]0 rows[/yellow]")
+            return
+        t = Table(box=box.ROUNDED)
+        for col in rows[0].keys():
+            t.add_column(col)
+        for r in rows:
+            t.add_row(*[str(v) for v in r.values()])
+        console.print(t)
+
+    elif args.action == "log":
+        rows = db.query(
+            "SELECT target, command, findings_count, scanned_at "
+            "FROM scan_log ORDER BY scanned_at DESC LIMIT 50"
+        )
+        t = Table(title="Log", box=box.ROUNDED)
+        for col in ("Target", "Command", "Findings", "When"):
+            t.add_column(col)
+        for r in rows:
+            t.add_row(r["target"], r["command"],
+                      str(r["findings_count"]), r["scanned_at"][:16])
+        console.print(t)
+
+    elif args.action == "clear":
+        for tbl in ("secrets", "emails", "repos", "targets", "scan_log", "web_loot"):
+            db.conn.execute(f"DELETE FROM {tbl}")
+        db.conn.commit()
+        console.print("[green]DB dibersihkan.[/green]")
+
+    db.close()
