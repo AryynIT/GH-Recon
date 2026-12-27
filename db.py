@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+"""Loot DB - SQLite storage for GH-Recon."""
+
 import sqlite3
 from pathlib import Path
 
