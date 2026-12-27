@@ -1,7 +1,14 @@
 #!/usr/bin/env python3
 """
-GH-Recon v10 - GitHub Recon + Web Audit + Strong Lab Stress + Defense + Loot DB
-HANYA untuk website/domain milik sendiri (localhost, IP privat, atau --i-own-this).
+GH-Recon v11
+- GitHub Recon (enum, secrets, emails, search, org, dork, batch)
+- Loot DB integration
+- Self Web Audit (attack)
+- Defense config generator (defense)
+- Stronger raw-socket load/stress tester for owned domains (.com/.id/.sch.id/.io)
+  including custom Host/SNI support when targeting localhost/IP behind domain.
+
+Authorized lab / owned domains only.
 """
 
 import argparse
@@ -33,7 +40,7 @@ except Exception:
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 console = Console()
 API = "https://api.github.com"
-WEB_UA = "GHRecon-StrongLab/10.0"
+WEB_UA = "GHRecon-AdvancedLab/11.0"
 
 SECRET_PATTERNS = {
     "AWS Access Key": r"AKIA[0-9A-Z]{16}",
@@ -50,6 +57,7 @@ SECRET_PATTERNS = {
 }
 
 
+# ===================== GUARD & UTILS =====================
 def is_private_or_local(host: str) -> bool:
     if host in ("localhost", "127.0.0.1", "::1", "0.0.0.0"):
         return True
@@ -68,32 +76,11 @@ def web_guard(url: str, allow_remote: bool = False):
         return
     if not allow_remote:
         console.print(
-            "[red]Target domain publik. Jika domain .com/.id ini milikmu sendiri, "
-            "jalankan dengan --i-own-this.[/red]"
+            "[red]Target domain publik terdeteksi. Jika domain .com/.id/.sch.id/.io "
+            "ini benar-benar milikmu, tambahkan flag --i-own-this.[/red]"
         )
         sys.exit(1)
-    console.print(f"[yellow]Remote target (pemilik sendiri): {host}[/yellow]")
-
-
-# ===================== GITHUB HELPERS =====================
-def parse_target(value):
-    value = value.strip().rstrip("/")
-    m = re.match(r"(?:https?://)?([^.]+)\.github\.io(?:/|$)", value)
-    if m:
-        return m.group(1), None
-    m = re.match(r"git@github\.com:([^/]+)/(.+?)(?:\.git)?$", value)
-    if m:
-        return m.group(1), m.group(2).removesuffix(".git")
-    value = re.sub(r"^https?://", "", value)
-    value = re.sub(r"^www\.", "", value)
-    value = re.sub(r"^github\.com/", "", value)
-    value = value.split("?")[0].split("#")[0]
-    parts = [p for p in value.split("/") if p]
-    if not parts:
-        return value, None
-    if len(parts) >= 2 and parts[0] in ("orgs", "users"):
-        return parts[1], None
-    return parts[0], (parts[1].removesuffix(".git") if len(parts) >= 2 else None)
+    console.print(f"[yellow]Domain milik sendiri: {host}[/yellow]")
 
 
 def headers(token=None):
@@ -133,7 +120,135 @@ def init_db(args):
     return LootDB(getattr(args, "db", None))
 
 
-# ===================== ATTACK KUAT (LAB SENDIRI) =====================
+def parse_target(value):
+    value = value.strip().rstrip("/")
+    m = re.match(r"(?:https?://)?([^.]+)\.github\.io(?:/|$)", value)
+    if m:
+        return m.group(1), None
+    m = re.match(r"git@github\.com:([^/]+)/(.+?)(?:\.git)?$", value)
+    if m:
+        return m.group(1), m.group(2).removesuffix(".git")
+    value = re.sub(r"^https?://", "", value)
+    value = re.sub(r"^www\.", "", value)
+    value = re.sub(r"^github\.com/", "", value)
+    value = value.split("?")[0].split("#")[0]
+    parts = [p for p in value.split("/") if p]
+    if not parts:
+        return value, None
+    if len(parts) >= 2 and parts[0] in ("orgs", "users"):
+        return parts[1], None
+    return parts[0], (parts[1].removesuffix(".git") if len(parts) >= 2 else None)
+
+
+def scan_repo_for_secrets(owner, name, branch, token, max_files=100):
+    findings = []
+    tree = fetch(f"{API}/repos/{owner}/{name}/git/trees/{branch}?recursive=1", token)
+    if not tree or "tree" not in tree:
+        return findings
+    suspicious = [
+        f for f in tree["tree"]
+        if f["type"] == "blob"
+        and f["path"].endswith((
+            ".env", ".txt", ".json", ".yml", ".yaml",
+            ".py", ".js", ".ts", ".php", ".java", ".go",
+            ".rb", ".sh", ".xml", ".ini", ".cfg", ".conf", ".md"
+        ))
+        and f.get("size", 0) < 200_000
+    ]
+    for f in suspicious[:max_files]:
+        try:
+            rr = requests.get(
+                f"https://raw.githubusercontent.com/{owner}/{name}/{branch}/{f['path']}",
+                timeout=10,
+            )
+            content = rr.text if rr.status_code == 200 else ""
+        except Exception:
+            continue
+        for label, pattern in SECRET_PATTERNS.items():
+            for m in re.finditer(pattern, content):
+                findings.append({
+                    "repo": name,
+                    "file": f["path"],
+                    "type": label,
+                    "match": m.group(0)[:80],
+                    "url": f"https://github.com/{owner}/{name}/blob/{branch}/{f['path']}",
+                })
+                break
+    return findings
+
+
+# ===================== WEB AUDIT =====================
+def cmd_attack(args):
+    url = args.url
+    web_guard(url, allow_remote=args.i_own_this)
+    console.rule(f"[bold red]Self Web Audit: {url}[/bold red]")
+    try:
+        r = requests.get(url, timeout=12, verify=False, headers={"User-Agent": WEB_UA})
+        h = {k.lower(): v for k, v in r.headers.items()}
+        t = Table(box=box.ROUNDED)
+        t.add_column("Header", style="cyan")
+        t.add_column("Status")
+        for k in ("strict-transport-security", "content-security-policy",
+                  "x-frame-options", "x-content-type-options",
+                  "referrer-policy"):
+            t.add_row(k, "[green]ADA[/green]" if k in h else "[red]MISSING[/red]")
+        console.print(t)
+        console.print(f"Status: {r.status_code} | Server: {h.get('server', '-')}")
+    except Exception as e:
+        console.print(f"[red]Error: {e}[/red]")
+
+
+# ===================== DEFENSE GENERATOR =====================
+def cmd_defense(args):
+    url = args.url
+    web_guard(url, allow_remote=args.i_own_this)
+    u = urlparse(url)
+    host = u.hostname or "127.0.0.1"
+    port = u.port or (443 if u.scheme == "https" else 80)
+    out = Path(args.output or "lab_nginx_hardened.conf")
+    conf = f"""# Generated by GH-Recon v11 Defense
+limit_req_zone $binary_remote_addr zone=lab_req:10m rate=15r/s;
+limit_conn_zone $binary_remote_addr zone=lab_conn:10m;
+
+server {{
+    listen {args.listen_port};
+    server_name {host} localhost;
+
+    limit_conn lab_conn 30;
+    limit_req zone=lab_req burst=40 nodelay;
+    limit_req_status 429;
+    limit_conn_status 429;
+
+    client_body_timeout 5s;
+    client_header_timeout 5s;
+    send_timeout 5s;
+    keepalive_timeout 10s;
+    client_max_body_size 2m;
+
+    add_header X-Frame-Options "DENY" always;
+    add_header X-Content-Type-Options "nosniff" always;
+    add_header Referrer-Policy "strict-origin-when-cross-origin" always;
+    add_header Content-Security-Policy "default-src 'self';" always;
+
+    location / {{
+        proxy_pass http://{host}:{port};
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_connect_timeout 3s;
+        proxy_read_timeout 5s;
+    }}
+}}
+"""
+    out.write_text(conf)
+    console.print(Panel.fit(
+        f"[green]Defense config dibuat:[/green] {out}\n"
+        f"Pasang ke Nginx lokal, listen port: {args.listen_port}",
+        title="Defense Ready",
+    ))
+
+
+# ===================== STRONG DOWN / LOAD TEST =====================
 def cmd_down(args):
     url = args.url
     web_guard(url, allow_remote=args.i_own_this)
@@ -149,11 +264,11 @@ def cmd_down(args):
     duration = args.duration
     mode = args.mode
 
-    console.rule(f"[bold red]STRONG LAB ATTACK ({mode.upper()}): {host}:{port}{path}[/bold red]")
+    console.rule(f"[bold red]STRONG LOAD ({mode.upper()}): {host}:{port}{path}[/bold red]")
     console.print(
         f"Threads: [bold]{threads}[/bold] | Duration: [bold]{duration}s[/bold] | "
         f"Mode: [bold]{mode}[/bold]\n"
-        "[dim]Mulai dalam 3 detik... (Ctrl+C stop)[/dim]"
+        "[dim]Mulai 3 detik... (Ctrl+C stop)[/dim]"
     )
     time.sleep(3)
 
@@ -252,58 +367,11 @@ def cmd_down(args):
         f"Connections: [green]{stats['conn']}[/green]\n"
         f"Requests sent: [green]{stats['sent']}[/green]\n"
         f"Errors/Timeouts: [red]{stats['err']}[/red]",
-        title="Strong Lab Result",
+        title="Strong Load Result",
     ))
 
 
-# ===================== WEB AUDIT & DEFENSE =====================
-def cmd_attack(args):
-    url = args.url
-    web_guard(url, allow_remote=args.i_own_this)
-    console.rule(f"[bold red]Self Web Audit: {url}[/bold red]")
-    try:
-        r = requests.get(url, timeout=12, verify=False, headers={"User-Agent": WEB_UA})
-        h = {k.lower(): v for k, v in r.headers.items()}
-        t = Table(box=box.ROUNDED)
-        t.add_column("Header", style="cyan")
-        t.add_column("Status")
-        for k in ("strict-transport-security", "content-security-policy",
-                  "x-frame-options", "x-content-type-options"):
-            t.add_row(k, "[green]ADA[/green]" if k in h else "[red]MISSING[/red]")
-        console.print(t)
-    except Exception as e:
-        console.print(f"[red]Error: {e}[/red]")
-
-
-def cmd_defense(args):
-    url = args.url
-    web_guard(url, allow_remote=args.i_own_this)
-    u = urlparse(url)
-    host = u.hostname or "127.0.0.1"
-    port = u.port or (443 if u.scheme == "https" else 80)
-    out = Path(args.output or "lab_nginx_hardened.conf")
-    conf = f"""limit_req_zone $binary_remote_addr zone=lab_req:10m rate=15r/s;
-limit_conn_zone $binary_remote_addr zone=lab_conn:10m;
-server {{
-    listen {args.listen_port};
-    server_name {host} localhost;
-    limit_conn lab_conn 25;
-    limit_req zone=lab_req burst=30 nodelay;
-    client_body_timeout 5s;
-    client_header_timeout 5s;
-    send_timeout 5s;
-    location / {{
-        proxy_pass http://{host}:{port};
-        proxy_set_header Host $host;
-        proxy_set_header X-Real-IP $remote_addr;
-    }}
-}}
-"""
-    out.write_text(conf)
-    console.print(f"[green]Defense config dibuat: {out}[/green]")
-
-
-# ===================== GITHUB COMMANDS =====================
+# ===================== GITHUB & LOOT COMMANDS =====================
 def cmd_enum(args):
     owner, repo = parse_target(args.username)
     db = init_db(args)
@@ -330,7 +398,30 @@ def cmd_enum(args):
 def cmd_secrets(args):
     owner, repo = parse_target(args.username)
     console.rule(f"[bold red]Secret Scan: {args.username}[/bold red]")
-    console.print(f"Scanning {owner}" + (f"/{repo}" if repo else ""))
+    findings = []
+    if repo:
+        r = fetch(f"{API}/repos/{owner}/{repo}", args.token)
+        if not r:
+            console.print("[red]Repo tidak ditemukan[/red]")
+            return
+        findings.extend(scan_repo_for_secrets(owner, repo, r["default_branch"], args.token))
+    else:
+        repos = get_user_repos(owner, args.token, limit=30)
+        for r in repos:
+            if r["fork"] and not args.include_forks:
+                continue
+            findings.extend(scan_repo_for_secrets(
+                r["owner"]["login"], r["name"], r["default_branch"], args.token
+            ))
+    if not findings:
+        console.print("[green]Tidak ada secret terdeteksi.[/green]")
+        return
+    t = Table(box=box.ROUNDED)
+    for c in ("Repo", "File", "Type", "Match"):
+        t.add_column(c)
+    for f in findings[:50]:
+        t.add_row(f["repo"], f["file"], f["type"], f["match"])
+    console.print(t)
 
 
 def cmd_loot(args):
@@ -356,7 +447,7 @@ def cmd_loot(args):
 
 # ===================== MAIN =====================
 def main():
-    p = argparse.ArgumentParser(description="GH-Recon v10")
+    p = argparse.ArgumentParser(description="GH-Recon v11")
     p.add_argument("--token")
     p.add_argument("--db")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -367,6 +458,7 @@ def main():
 
     s = sub.add_parser("secrets")
     s.add_argument("username")
+    s.add_argument("--include-forks", action="store_true")
     s.set_defaults(func=cmd_secrets)
 
     a = sub.add_parser("attack")
